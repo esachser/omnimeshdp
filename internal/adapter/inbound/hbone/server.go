@@ -57,7 +57,7 @@ func NewServer(addr string, tlsConfig ...*tls.Config) *Server {
 		Addr:        addr,
 		Handler:     s,
 		IdleTimeout: 120 * time.Second,
-		HTTP2:       &http.HTTP2Config{},
+		HTTP2:       serverHTTP2Config(),
 		Protocols:   serverProtocols(s.tlsConfig != nil),
 		TLSConfig:   s.tlsConfig,
 		ConnState:   s.onConnState,
@@ -129,6 +129,28 @@ func (s *Server) onConnState(conn net.Conn, state http.ConnState) {
 				model.MetricAttribute{Key: outbound.MetricAttrDirection, Value: "ingress"},
 			)
 		}
+	}
+}
+
+const (
+	// maxTunnelsPerConn is how many tunnels share one connection. A client with more
+	// tunnels opens another connection.
+	maxTunnelsPerConn = 100
+	// tunnelReceiveBuffer is how much unread data one tunnel may hold in the server.
+	tunnelReceiveBuffer = 1 << 20
+)
+
+// serverHTTP2Config gives each connection room for the full buffers of all its
+// tunnels. With the default, which is one buffer for the whole connection, a single
+// service that stops reading blocks every tunnel beside it.
+//
+// The net/http documentation asks for less than 4 MiB per connection, but Go accepts
+// larger values. TestClient_StalledTunnelDoesNotBlockOthers fails if that changes.
+func serverHTTP2Config() *http.HTTP2Config {
+	return &http.HTTP2Config{
+		MaxConcurrentStreams:          maxTunnelsPerConn,
+		MaxReceiveBufferPerStream:     tunnelReceiveBuffer,
+		MaxReceiveBufferPerConnection: maxTunnelsPerConn * tunnelReceiveBuffer,
 	}
 }
 

@@ -187,8 +187,7 @@ func (t *Tunnel) Close() error {
 // Client establishes and manages HTTP/2 HBONE tunnels to mesh endpoints.
 type Client struct {
 	httpClient  *http.Client
-	mu          sync.RWMutex
-	tlsClients  map[string]*http.Client
+	tlsClients  *tlsClientCache
 	telemetryMu sync.RWMutex
 	telemetry   outbound.TelemetryProvider
 }
@@ -234,9 +233,8 @@ func NewClient() *Client {
 	protos := new(http.Protocols)
 	protos.SetUnencryptedHTTP2(true)
 
-	c := &Client{
-		tlsClients: make(map[string]*http.Client),
-	}
+	c := &Client{}
+	c.tlsClients = newTLSClientCache(c.newTLSClient)
 
 	transport := &http.Transport{
 		Protocols:         protos,
@@ -259,30 +257,25 @@ func NewClient() *Client {
 	return c
 }
 
-func (c *Client) getClient(targetHost string, tlsConfig *tls.Config) (*http.Client, string) {
+// getClient returns the HTTP client and the URL for a tunnel to targetHost.
+func (c *Client) getClient(targetHost string, tlsConfig *tls.Config) (*http.Client, string, error) {
 	if tlsConfig == nil {
-		return c.httpClient, "http://" + targetHost
+		return c.httpClient, "http://" + targetHost, nil
 	}
-
-	key := fmt.Sprintf("%p|%s", tlsConfig, targetHost)
-	c.mu.RLock()
-	client, ok := c.tlsClients[key]
-	c.mu.RUnlock()
-	if ok {
-		return client, "https://" + targetHost
+	client, err := c.tlsClients.get(targetHost, tlsConfig)
+	if err != nil {
+		return nil, "", err
 	}
+	return client, "https://" + targetHost, nil
+}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if client, ok := c.tlsClients[key]; ok {
-		return client, "https://" + targetHost
-	}
-
+// newTLSClient builds an HTTP/2 client that connects to targetHost with cfg.
+func (c *Client) newTLSClient(targetHost string, cfg *tls.Config) *http.Client {
 	protos := new(http.Protocols)
 	protos.SetHTTP2(true)
 
-	cfg := tlsConfig.Clone()
 	t := &http.Transport{
+		IdleConnTimeout: idleConnTimeout,
 		Protocols:       protos,
 		HTTP2:           &http.HTTP2Config{},
 		TLSClientConfig: cfg,
@@ -334,9 +327,7 @@ func (c *Client) getClient(targetHost string, tlsConfig *tls.Config) (*http.Clie
 		ForceAttemptHTTP2: true,
 	}
 
-	client = &http.Client{Transport: t}
-	c.tlsClients[key] = client
-	return client, "https://" + targetHost
+	return &http.Client{Transport: t}
 }
 
 // OpenTunnel performs the HTTP/2 HBONE CONNECT handshake to targetHost without reading from
@@ -381,9 +372,12 @@ func (c *Client) OpenTunnelWithTimeout(
 
 // OpenTunnelWithOptions performs the HTTP/2 HBONE CONNECT handshake configured by opts.
 func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) (*Tunnel, error) {
-	pr, pw := io.Pipe()
+	httpClient, reqURL, err := c.getClient(opts.TargetHost, opts.TLSConfig)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", domain.ErrTunnelFailed, err)
+	}
 
-	httpClient, reqURL := c.getClient(opts.TargetHost, opts.TLSConfig)
+	pr, pw := io.Pipe()
 
 	reqCtx, cancelReq := context.WithCancel(ctx)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodConnect, reqURL, pr)
