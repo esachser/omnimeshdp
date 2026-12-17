@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: omnimeshdp
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-amd64, runner: ubuntu-24.04 }
+          - { name: linux-arm64, runner: ubuntu-24.04-arm }
+          - { name: windows-amd64, runner: windows-2025 }
+          - { name: macos-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: omnimeshdp
+          persist-credentials: false
+      # go.mod points to ../omnimeshcontrol until the shared API module exists (E01-4).
+      - uses: actions/checkout@v7
+        with:
+          repository: esachser/omnimeshcontrol
+          path: omnimeshcontrol
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: omnimeshdp/go.mod
+          cache-dependency-path: omnimeshdp/go.sum
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go test ./...
+
+  # Platforms without a test job above. They only have to compile.
+  build:
+    name: Build (${{ matrix.goos }}-${{ matrix.goarch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: darwin, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: omnimeshdp
+          persist-credentials: false
+      # go.mod points to ../omnimeshcontrol until the shared API module exists (E01-4).
+      - uses: actions/checkout@v7
+        with:
+          repository: esachser/omnimeshcontrol
+          path: omnimeshcontrol
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: omnimeshdp/go.mod
+          cache-dependency-path: omnimeshdp/go.sum
+      - run: go build ./...
