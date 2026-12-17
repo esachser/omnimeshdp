@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package model
 
 // OriginalPacketInfo holds the metadata of the original packet prior to interception.

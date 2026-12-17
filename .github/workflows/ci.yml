@@ -20,6 +20,17 @@ defaults:
     working-directory: omnimeshdp
 
 jobs:
+  license:
+    name: License headers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: omnimeshdp
+          persist-credentials: false
+      - run: script/check-license-headers.sh
+
   test:
     name: Test (${{ matrix.name }})
     strategy:

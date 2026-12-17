@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Package sockmark tags sockets opened by the proxy itself with a firewall mark
 // (SO_MARK) so that Linux packet processors (nftables/iptables) can exempt the
 // proxy's own outbound traffic from redirection and avoid redirect loops.

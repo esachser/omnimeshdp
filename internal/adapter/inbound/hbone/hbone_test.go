@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package hbone_test
 
 import (
@@ -768,6 +770,10 @@ func TestHBONEServer_AuthorizerDeniesBeforeDialAndPreventsHeaderSpoofing(t *test
 		t.Fatalf("expected authorized tunnel to succeed, got %v", err)
 	}
 	_ = tun.Close()
+	// The tunnel can open before the backend goroutine counts the connection.
+	for deadline := time.Now().Add(5 * time.Second); backendAccepts.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if backendAccepts.Load() != 1 {
 		t.Fatalf("expected 1 backend accept for authorized connection, got %d", backendAccepts.Load())
 	}
