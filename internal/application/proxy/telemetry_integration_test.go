@@ -287,19 +287,7 @@ func TestE2E_TelemetryHTTP1_GRPC_Authz_MTLS_And_Sampling(t *testing.T) {
 	}
 
 	// Verify node-a & node-b metrics via ManualReader and Prometheus /metrics scrape.
-	var mA, mB map[string]metricdata.Metrics
-	metricsDeadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(metricsDeadline) {
-		mA = collectMetricNamesAndData(t, readerA)
-		mB = collectMetricNamesAndData(t, readerB)
-		if _, ok := mA[outbound.MetricConnectionsTotal]; ok {
-			if _, okB := mB[outbound.MetricConnectionsTotal]; okB {
-				break
-			}
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	for _, expected := range []string{
+	wantA := []string{
 		outbound.MetricRequestsTotal,
 		outbound.MetricRequestsEgressTotal,
 		outbound.MetricRequestsDurationMs,
@@ -317,13 +305,8 @@ func TestE2E_TelemetryHTTP1_GRPC_Authz_MTLS_And_Sampling(t *testing.T) {
 		outbound.MetricLBSelectionsTotal,
 		outbound.MetricLBEndpointsHealthy,
 		outbound.MetricLBEndpointsTotal,
-	} {
-		if _, ok := mA[expected]; !ok {
-			t.Fatalf("expected node-a metric %q to be recorded", expected)
-		}
 	}
-
-	for _, expected := range []string{
+	wantB := []string{
 		outbound.MetricRequestsTotal,
 		outbound.MetricRequestsIngressTotal,
 		outbound.MetricRequestsDurationMs,
@@ -333,10 +316,31 @@ func TestE2E_TelemetryHTTP1_GRPC_Authz_MTLS_And_Sampling(t *testing.T) {
 		outbound.MetricAuthzDenialsTotal,
 		outbound.MetricAuthzEvaluationDurationUs,
 		outbound.MetricAuthzPoliciesCached,
-	} {
-		if _, ok := mB[expected]; !ok {
-			t.Fatalf("expected node-b metric %q to be recorded", expected)
+	}
+	missing := func(got map[string]metricdata.Metrics, want []string) []string {
+		var names []string
+		for _, name := range want {
+			if _, ok := got[name]; !ok {
+				names = append(names, name)
+			}
 		}
+		return names
+	}
+
+	// Wait for all of them: some, such as the connection duration, are recorded only
+	// after the connection closes.
+	var missingA, missingB []string
+	metricsDeadline := time.Now().Add(5 * time.Second)
+	for {
+		missingA = missing(collectMetricNamesAndData(t, readerA), wantA)
+		missingB = missing(collectMetricNamesAndData(t, readerB), wantB)
+		if len(missingA)+len(missingB) == 0 || time.Now().After(metricsDeadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(missingA)+len(missingB) > 0 {
+		t.Fatalf("metrics not recorded: node-a %v, node-b %v", missingA, missingB)
 	}
 
 	// Verify live Prometheus scrape endpoint on node-b.
