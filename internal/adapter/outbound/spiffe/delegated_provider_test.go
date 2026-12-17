@@ -170,7 +170,8 @@ func TestDelegatedWorkloadProvider_GetClientTLSConfigByPID(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	provider, err := spiffe.NewDelegatedWorkloadProvider(ctx, "tcp://"+addr, bundle, "omnimesh.local")
+	provider, err := spiffe.NewDelegatedWorkloadProvider(ctx, "tcp://"+addr, bundle, "omnimesh.local",
+		spiffe.WithProcessStartTime(func(uint64) (uint64, error) { return 1, nil }))
 	if err != nil {
 		t.Fatalf("NewDelegatedWorkloadProvider failed: %v", err)
 	}
@@ -259,4 +260,3 @@ func TestDelegatedWorkloadProvider_ZeroPID(t *testing.T) {
 		t.Errorf("expected ErrSVIDNotFound, got: %v", err)
 	}
 }
-
