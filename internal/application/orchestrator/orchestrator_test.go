@@ -284,8 +284,15 @@ func TestOrchestrator_FullSuccessfulFlow(t *testing.T) {
 		errCh <- orch.Run(ctx)
 	}()
 
-	// Give orchestrator time to advance through steps 1-9
-	time.Sleep(100 * time.Millisecond)
+	// Wait for the last steps: the packet processor runs and the update stream is open.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		mockCP.mu.Lock()
+		streaming := mockCP.streamUpdatesCalled
+		mockCP.mu.Unlock()
+		if streaming && mockProc.isRunCalled() {
+			break
+		}
+	}
 
 	if !tlsFactoryCalled {
 		t.Errorf("expected TLS factory to be called in Step 2")

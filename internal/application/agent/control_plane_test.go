@@ -122,6 +122,21 @@ func (m *mockCPClient) StreamUpdates(ctx context.Context, onUpdate func(*omnimes
 	return nil
 }
 
+// waitForSecondStream waits until the agent opens its second stream, which is the
+// last step of a reconnection.
+func (m *mockCPClient) waitForSecondStream(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		m.mu.Lock()
+		calls := m.streamUpdatesCalls
+		m.mu.Unlock()
+		if calls >= 2 {
+			return
+		}
+	}
+	t.Fatal("the agent did not reconnect in 5 seconds")
+}
+
 func (m *mockCPClient) Run(ctx context.Context, reg *model.NodeRegistration) error {
 	return nil
 }
@@ -175,8 +190,7 @@ func TestControlPlaneAgent_ReconnectOnStreamFailure(t *testing.T) {
 		streamDone <- cpAgent.StreamUpdates(ctx, nil)
 	}()
 
-	// Wait for reconnection to happen
-	time.Sleep(100 * time.Millisecond)
+	mock.waitForSecondStream(t)
 
 	mock.mu.Lock()
 	connectCalls := mock.connectCalls
@@ -252,8 +266,7 @@ func TestControlPlaneAgent_ReconnectRetryLoop(t *testing.T) {
 		streamDone <- cpAgent.StreamUpdates(ctx, nil)
 	}()
 
-	// Wait enough for the 2 failed connect attempts (10ms each) + successful connect
-	time.Sleep(150 * time.Millisecond)
+	mock.waitForSecondStream(t)
 
 	mock.mu.Lock()
 	connectCalls := mock.connectCalls
@@ -302,8 +315,7 @@ func TestControlPlaneAgent_ReconnectRegistrationRetryLoop(t *testing.T) {
 		streamDone <- cpAgent.StreamUpdates(ctx, nil)
 	}()
 
-	// Wait enough for 2 failed registrations + successful registration
-	time.Sleep(150 * time.Millisecond)
+	mock.waitForSecondStream(t)
 
 	mock.mu.Lock()
 	regCalls := mock.registerCalls
@@ -399,8 +411,7 @@ func TestControlPlaneAgent_LabelsPreservedAcrossReconnect(t *testing.T) {
 		streamDone <- cpAgent.StreamUpdates(ctx, nil)
 	}()
 
-	// Wait for reconnect to occur
-	time.Sleep(100 * time.Millisecond)
+	mock.waitForSecondStream(t)
 
 	mock.mu.Lock()
 	reconnLabels := mock.lastRegisteredNode.Labels
