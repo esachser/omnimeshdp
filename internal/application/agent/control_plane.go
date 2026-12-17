@@ -255,14 +255,12 @@ func (a *ControlPlaneAgent) SendServiceUpdates(ctx context.Context, added, remov
 	}
 	for _, s := range removed {
 		delete(svcMap, s.Key())
-		if a.lastHealth != nil {
-			// Clean up health for removed services
-			for k := range a.lastHealth {
-				if s.Key() == s.Namespace+"/"+s.Name+"/"+s.ID {
-					delete(a.lastHealth, k)
-				}
-			}
+		// Health reports name the route, which is the instance id or else the service name.
+		routeName := s.ID
+		if routeName == "" {
+			routeName = s.Name
 		}
+		delete(a.lastHealth, healthKey(s.Namespace, s.Name, routeName))
 	}
 	for _, s := range added {
 		svcMap[s.Key()] = s
@@ -277,14 +275,18 @@ func (a *ControlPlaneAgent) SendServiceUpdates(ctx context.Context, added, remov
 	return a.client.SendServiceUpdates(ctx, added, removed)
 }
 
+// healthKey identifies the last health report of one service instance.
+func healthKey(namespace, service, route string) string {
+	return namespace + "/" + service + "/" + route
+}
+
 // SendHealthReport sends an endpoint health status report to the Control Plane and tracks it.
 func (a *ControlPlaneAgent) SendHealthReport(ctx context.Context, report *omnimeshv1.HealthReport) error {
 	a.mu.Lock()
 	if a.lastHealth == nil {
 		a.lastHealth = make(map[string]*omnimeshv1.HealthReport)
 	}
-	key := report.Namespace + "/" + report.ServiceName + "/" + report.RouteName
-	a.lastHealth[key] = report
+	a.lastHealth[healthKey(report.Namespace, report.ServiceName, report.RouteName)] = report
 	a.mu.Unlock()
 
 	return a.client.SendHealthReport(ctx, report)
