@@ -70,3 +70,11 @@ sudo INTERCEPTION_TYPE=iptables ./bin/omnimeshdp
 ```
 
 The proxy marks its own outbound sockets with `SO_MARK 0x10ed` (see `internal/adapter/sockmark`) and the rules skip that mark, preventing redirect loops. Rules are removed on shutdown and replaced on the next start if the process crashed.
+
+## License
+
+Omnimesh is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version. See the [LICENSE](LICENSE) file for the full text.
+
+SPDX-License-Identifier: `GPL-3.0-or-later`
