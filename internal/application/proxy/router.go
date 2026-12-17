@@ -948,12 +948,24 @@ func resolveRetryConfig(defaults model.RetryConfig, policy *omnimeshv1.TrafficPo
 		cfg.BackoffMax = cfg.BackoffBase
 	}
 
-	if len(rp.RetryOn) > 0 {
+	if len(rp.RetryConditions) > 0 {
+		cfg.RetryOnConnectFail = false
+		cfg.RetryOn5xx = false
+		for _, condition := range rp.RetryConditions {
+			switch condition {
+			case omnimeshv1.RetryCondition_RETRY_CONDITION_CONNECTION_FAILURE:
+				cfg.RetryOnConnectFail = true
+			case omnimeshv1.RetryCondition_RETRY_CONDITION_HTTP_5XX:
+				cfg.RetryOn5xx = true
+			}
+		}
+	} else if len(rp.RetryOn) > 0 {
+		// A control plane from before the enum sends only names.
 		cfg.RetryOnConnectFail = false
 		cfg.RetryOn5xx = false
 		for _, tok := range rp.RetryOn {
 			switch strings.ToLower(strings.TrimSpace(tok)) {
-			case "connect-failure", "connect_failure", "reset":
+			case "connection-failure", "connect-failure", "connect_failure", "reset":
 				cfg.RetryOnConnectFail = true
 			case "5xx":
 				cfg.RetryOn5xx = true
