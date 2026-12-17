@@ -260,4 +260,3 @@ func TestDelegatedWorkloadProvider_ZeroPID(t *testing.T) {
 		t.Errorf("expected ErrSVIDNotFound, got: %v", err)
 	}
 }
-
