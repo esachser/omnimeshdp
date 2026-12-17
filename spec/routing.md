@@ -168,7 +168,7 @@ A `502 Bad Gateway` returned by a peer agent during the HBONE `CONNECT` handshak
 |---|---|---|
 | HTTP `200 OK` | Tunnel established | Proceed to stream `localConn`. **Never retry** errors occurring *after* `200 OK` (bytes already in flight). |
 | HTTP `502 Bad Gateway` | **Wrong routing choice** | **Always retryable** (up to retry budget) against a different endpoint. Does not mark endpoint unhealthy. |
-| Dial / transport failure to peer agent before response (e.g., TCP refused, reset, handshake timeout) | Connection failure | Retryable against a different endpoint if `RetryPolicyInfo.RetryOn` includes `connect-failure` (or by default if configured for connect failures); never retried if `ctx` is canceled. |
+| Dial / transport failure to peer agent before response (e.g., TCP refused, reset, handshake timeout) | Connection failure | Retryable against a different endpoint if `RetryPolicyInfo.RetryConditions` includes `RETRY_CONDITION_CONNECTION_FAILURE`, written `connection-failure` in a policy (or by default if configured for connect failures); never retried if `ctx` is canceled. |
 | HTTP `400 Bad Request`, `401`, `403 Forbidden`, `405` | Permanent / policy error | **Not retryable**. Fail immediately and close `localConn`. |
 | Caller context canceled (`ctx.Err() != nil`) | Aborted | **Not retryable**. Stop immediately. |
 
