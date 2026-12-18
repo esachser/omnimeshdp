@@ -504,20 +504,6 @@ func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) 
 	}, nil
 }
 
-// Tunnel creates an HBONE CONNECT tunnel to targetHost, tunneling the provided localConn to realDest.
-// If tlsConfig is provided, the tunnel connects via mTLS presenting the service's SVID;
-// otherwise, cleartext HTTP/2 (h2c) is used.
-func (c *Client) Tunnel(
-	ctx context.Context,
-	localConn net.Conn,
-	targetHost string,
-	realDest string,
-	identity string,
-	tlsConfig ...*tls.Config,
-) error {
-	return c.TunnelToService(ctx, localConn, targetHost, realDest, "", identity, tlsConfig...)
-}
-
 // TunnelToService creates an HBONE CONNECT tunnel to targetHost, carrying both the intercepted realDest
 // and the target serviceID (via x-omnimesh-node-service-id) so the destination agent can connect to the
 // locally configured service host and port.

@@ -628,9 +628,12 @@ func TestE2E_Authz_HBONEServerDirectNilAuthorizerBackwardsCompat(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	srv := hbone.NewServer(srvLn.Addr().String())
+	srv.SetServices([]model.NodeServiceInfo{
+		{Namespace: "default", Name: "echo", ID: "echo-1", Host: "127.0.0.1", Port: echoLn.Addr().(*net.TCPAddr).Port},
+	})
 	go func() { _ = srv.Serve(ctx, srvLn) }()
 
-	tun, err := hbone.NewClient().OpenTunnel(ctx, srvLn.Addr().String(), echoLn.Addr().String(), "", "unauth-test")
+	tun, err := hbone.NewClient().OpenTunnel(ctx, srvLn.Addr().String(), echoLn.Addr().String(), "echo-1", "unauth-test")
 	if err != nil {
 		t.Fatalf("expected nil-authorizer HBONE server to stay backwards compatible, got %v", err)
 	}

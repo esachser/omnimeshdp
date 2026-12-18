@@ -62,6 +62,7 @@ func TestHBONETunnelEcho(t *testing.T) {
 	_ = hbListener.Close()
 
 	server := hbone.NewServer(hbAddr)
+	server.SetServices([]model.NodeServiceInfo{serviceAt(t, "echo-1", echoAddr)})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -86,11 +87,12 @@ func TestHBONETunnelEcho(t *testing.T) {
 
 	tunnelErrCh := make(chan error, 1)
 	go func() {
-		err := client.Tunnel(
+		err := client.TunnelToService(
 			ctx,
 			proxySide,
 			hbAddr,
 			echoAddr,
+			"echo-1",
 			"test-identity",
 		)
 		tunnelErrCh <- err
@@ -248,6 +250,7 @@ func TestHBONETunnelEcho_MTLS(t *testing.T) {
 	_ = hbListener.Close()
 
 	server := hbone.NewServer(hbAddr, serverTLS)
+	server.SetServices([]model.NodeServiceInfo{serviceAt(t, "echo-1", echoAddr)})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -272,11 +275,12 @@ func TestHBONETunnelEcho_MTLS(t *testing.T) {
 
 	tunnelErrCh := make(chan error, 1)
 	go func() {
-		err := client.Tunnel(
+		err := client.TunnelToService(
 			ctx,
 			proxySide,
 			hbAddr,
 			echoAddr,
+			"echo-1",
 			clientSVID.ID.String(),
 			clientTLS,
 		)
@@ -427,13 +431,14 @@ func TestHBONEOpenTunnel_StatusErrorsAndTimeoutLifetime(t *testing.T) {
 	defer cancel()
 
 	server := hbone.NewServer(hbAddr)
+	server.SetServices([]model.NodeServiceInfo{serviceAt(t, "closed-1", closedAddr)})
 	go func() {
 		_ = server.Serve(ctx, hbLn)
 	}()
 
 	client := hbone.NewClient()
 
-	_, err = client.OpenTunnelWithTimeout(ctx, 2*time.Second, hbAddr, closedAddr, "", "test-id")
+	_, err = client.OpenTunnelWithTimeout(ctx, 2*time.Second, hbAddr, closedAddr, "closed-1", "test-id")
 	if err == nil {
 		t.Fatal("expected 502 error, got nil")
 	}
@@ -496,7 +501,8 @@ func TestHBONEOpenTunnel_StatusErrorsAndTimeoutLifetime(t *testing.T) {
 		}
 	}()
 
-	tunnel, err := client.OpenTunnelWithTimeout(ctx, 80*time.Millisecond, hbAddr, echoLn.Addr().String(), "", "test-id")
+	server.SetServices([]model.NodeServiceInfo{serviceAt(t, "echo-1", echoLn.Addr().String())})
+	tunnel, err := client.OpenTunnelWithTimeout(ctx, 80*time.Millisecond, hbAddr, echoLn.Addr().String(), "echo-1", "test-id")
 	if err != nil {
 		t.Fatalf("expected tunnel to open before 80ms connectTimeout, got: %v", err)
 	}
@@ -612,6 +618,7 @@ func TestHBONEServer_EnforcesHTTP2ProtocolAndSetTLSConfig(t *testing.T) {
 
 		server := hbone.NewServer(hbAddr)
 		server.SetTLSConfig(serverTLS)
+		server.SetServices([]model.NodeServiceInfo{serviceAt(t, "echo-1", echoLn.Addr().String())})
 		go func() { _ = server.Serve(ctx, hbLn) }()
 
 		h1TLSClient := &http.Client{
@@ -629,7 +636,7 @@ func TestHBONEServer_EnforcesHTTP2ProtocolAndSetTLSConfig(t *testing.T) {
 		}
 
 		client := hbone.NewClient()
-		tunnel, err := client.OpenTunnelWithTimeout(ctx, 2*time.Second, hbAddr, echoLn.Addr().String(), "", clientSVID.ID.String(), clientTLS)
+		tunnel, err := client.OpenTunnelWithTimeout(ctx, 2*time.Second, hbAddr, echoLn.Addr().String(), "echo-1", clientSVID.ID.String(), clientTLS)
 		if err != nil {
 			t.Fatalf("expected mTLS HBONE tunnel after SetTLSConfig, got: %v", err)
 		}
