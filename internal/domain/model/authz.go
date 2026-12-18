@@ -106,9 +106,11 @@ const (
 	AuthzReasonUnauthenticated         AuthzReason = "unauthenticated"
 	AuthzReasonInvalidIdentity         AuthzReason = "invalid_identity"
 	AuthzReasonL7Required              AuthzReason = "l7_required"
-	AuthzReasonDryRunPolicy            AuthzReason = "dry_run_policy"
-	AuthzReasonPermissiveDefault       AuthzReason = "permissive_default"
-	AuthzReasonDisabled                AuthzReason = "disabled"
+	// AuthzReasonDryRunPolicy is kept for compatibility. A DRY_RUN policy no longer
+	// decides traffic; see AuthzDecision.DryRunPolicy.
+	AuthzReasonDryRunPolicy      AuthzReason = "dry_run_policy"
+	AuthzReasonPermissiveDefault AuthzReason = "permissive_default"
+	AuthzReasonDisabled          AuthzReason = "disabled"
 )
 
 // SPIFFEIdentity holds the parsed components of a SPIFFE URI.
@@ -365,12 +367,15 @@ type AuthzRequest struct {
 
 // AuthzDecision represents the outcome of evaluating an AuthzRequest.
 type AuthzDecision struct {
-	Allowed                 bool
-	DryRun                  bool
-	WouldDeny               bool
-	RequiresL7              bool
-	Reason                  AuthzReason
-	MatchedPolicy           string
+	Allowed       bool
+	DryRun        bool
+	WouldDeny     bool
+	RequiresL7    bool
+	Reason        AuthzReason
+	MatchedPolicy string
+	// DryRunPolicy names a DRY_RUN policy that matched. It never changes Allowed;
+	// WouldDeny says whether it would have denied traffic that was allowed.
+	DryRunPolicy            string
 	Mode                    AuthzMode
 	SourceIdentity          SPIFFEIdentity
 	ResolvedDestNamespace   string
