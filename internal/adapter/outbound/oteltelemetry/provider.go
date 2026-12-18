@@ -36,6 +36,7 @@ type providerOptions struct {
 	syncSpanProcessor     bool
 	metricsListener       net.Listener
 	metricsListenerOpener func(network, addr string) (net.Listener, error)
+	readinessCheck        func() error
 }
 
 // WithMetricReader attaches an additional sdkmetric.Reader (e.g., sdkmetric.NewManualReader in tests).
@@ -75,6 +76,14 @@ func WithMetricsListener(ln net.Listener) Option {
 func WithMetricsListenerOpener(fn func(network, addr string) (net.Listener, error)) Option {
 	return func(o *providerOptions) {
 		o.metricsListenerOpener = fn
+	}
+}
+
+// WithReadinessCheck adds a /readyz endpoint to the Prometheus HTTP server. It answers
+// 200 when check returns nil, and 503 with the error otherwise.
+func WithReadinessCheck(check func() error) Option {
+	return func(o *providerOptions) {
+		o.readinessCheck = check
 	}
 }
 
@@ -238,6 +247,18 @@ func (p *Provider) startPrometheusServer(cfg model.MetricsConfig, reg *prometheu
 	mux.Handle(metricsPath, promhttp.HandlerFor(reg, promhttp.HandlerOpts{
 		EnableOpenMetrics: true,
 	}))
+	if check := pOpts.readinessCheck; check != nil && metricsPath != "/readyz" {
+		mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+			if err := check(); err != nil {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprintln(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok\n"))
+		})
+	}
 	if metricsPath != "/healthz" {
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)

@@ -65,6 +65,8 @@ type Orchestrator struct {
 	telemetry             outbound.TelemetryProvider
 	telemetryOwned        bool
 	metricsListenerOpener ListenerOpener
+	// interceptionStartTimeout bounds how long startup waits for traffic capture.
+	interceptionStartTimeout time.Duration
 
 	// Internal state across steps
 	runCtx             context.Context
@@ -86,13 +88,55 @@ type Orchestrator struct {
 	processorCancel    context.CancelFunc
 	processorDone      chan struct{}
 	currentSubnets     []string
-	servicesToDeploy   []model.NodeServiceInfo
-	serviceManager     *service.Manager
+	// interceptionErr says why traffic capture is not active, or is nil when it is
+	// (or when there is nothing to capture). Protected by mu.
+	interceptionErr error
+	// running is true once startup finished. Protected by mu.
+	running          bool
+	servicesToDeploy []model.NodeServiceInfo
+	serviceManager   *service.Manager
 
 	processorMu sync.Mutex
 	wg          sync.WaitGroup
 	stopped     bool
 	mu          sync.Mutex
+}
+
+// DefaultInterceptionStartTimeout is how long startup waits for traffic capture to
+// become active before it gives up.
+const DefaultInterceptionStartTimeout = 10 * time.Second
+
+// errInterceptionNotStarted is the readiness state before traffic capture starts.
+var errInterceptionNotStarted = errors.New("traffic capture has not started")
+
+// WithInterceptionStartTimeout sets how long startup waits for traffic capture to
+// become active. The default is DefaultInterceptionStartTimeout.
+func WithInterceptionStartTimeout(timeout time.Duration) Option {
+	return func(o *Orchestrator) {
+		o.interceptionStartTimeout = timeout
+	}
+}
+
+// Ready returns nil when the agent has finished starting and its traffic capture is
+// active, and otherwise an error that says why it is not ready. Losing the control
+// plane later does not change it, because the data plane keeps working without it.
+func (o *Orchestrator) Ready() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.interceptionErr != nil {
+		return fmt.Errorf("not ready: %w", o.interceptionErr)
+	}
+	if !o.running {
+		return errors.New("not ready: the agent is starting")
+	}
+	return nil
+}
+
+// setInterceptionErr records why traffic capture is not active, or nil when it is.
+func (o *Orchestrator) setInterceptionErr(err error) {
+	o.mu.Lock()
+	o.interceptionErr = err
+	o.mu.Unlock()
 }
 
 // WithConfigPath sets the path to the configuration file.
@@ -209,6 +253,8 @@ func NewOrchestrator(opts ...Option) *Orchestrator {
 		listenerOpener: func(network, address string) (net.Listener, error) {
 			return net.Listen(network, address)
 		},
+		interceptionStartTimeout: DefaultInterceptionStartTimeout,
+		interceptionErr:          errInterceptionNotStarted,
 	}
 
 	for _, opt := range opts {
@@ -245,6 +291,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		if o.metricsListenerOpener != nil {
 			otelOpts = append(otelOpts, oteltelemetry.WithMetricsListenerOpener(o.metricsListenerOpener))
 		}
+		otelOpts = append(otelOpts, oteltelemetry.WithReadinessCheck(o.Ready))
 		tp, err := oteltelemetry.NewProvider(ctx, o.config.Observability, o.config.ControlPlane.NodeID, otelOpts...)
 		if err != nil {
 			return fmt.Errorf("%w: %w", domain.ErrObservabilityInitFailed, err)
@@ -487,7 +534,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	if err := o.syncPacketProcessorSubnets(subnets); err != nil {
 		return fmt.Errorf("%w: %v", domain.ErrPacketProcessorInitFailed, err)
 	}
-	log.Println("[Step 7/10] Packet filtering configured and processor running.")
+	log.Println("[Step 7/10] Packet filtering configured and traffic capture active.")
 
 	// Step 8: Read from config and files what services to deploy.
 	log.Println("[Step 8/10] Reading from config and files what services to deploy...")
@@ -558,6 +605,9 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		}
 	}()
 
+	o.mu.Lock()
+	o.running = true
+	o.mu.Unlock()
 	log.Println("[Step 9/10] OmnimeshDP running and listening for updates. Ready to process traffic.")
 
 	select {
@@ -580,6 +630,7 @@ func (o *Orchestrator) Cleanup() {
 		return
 	}
 	o.stopped = true
+	o.running = false
 	proc := o.packetProcessor
 	procCancel := o.processorCancel
 	svcMgr := o.serviceManager
@@ -749,10 +800,13 @@ func (o *Orchestrator) syncPacketProcessorSubnets(subnets []string) error {
 		if currentProc != nil {
 			if updater, ok := currentProc.(outbound.SubnetUpdater); ok {
 				if err := updater.UpdateSubnets(nil); err != nil {
-					return fmt.Errorf("failed to clear intercepted subnets: %w", err)
+					err = fmt.Errorf("failed to clear intercepted subnets: %w", err)
+					o.setInterceptionErr(err)
+					return err
 				}
 				o.mu.Lock()
 				o.currentSubnets = nil
+				o.interceptionErr = nil
 				o.mu.Unlock()
 				log.Println("Intercepted subnets cleared (no active namespaces).")
 				return nil
@@ -761,6 +815,7 @@ func (o *Orchestrator) syncPacketProcessorSubnets(subnets []string) error {
 		}
 		o.mu.Lock()
 		o.currentSubnets = nil
+		o.interceptionErr = nil // nothing to capture
 		o.mu.Unlock()
 		log.Println("Packet processor idle (no active namespace subnets).")
 		return nil
@@ -769,10 +824,13 @@ func (o *Orchestrator) syncPacketProcessorSubnets(subnets []string) error {
 	if currentProc != nil {
 		if updater, ok := currentProc.(outbound.SubnetUpdater); ok {
 			if err := updater.UpdateSubnets(normalized); err != nil {
-				return fmt.Errorf("failed to update intercepted subnets: %w", err)
+				err = fmt.Errorf("failed to update intercepted subnets: %w", err)
+				o.setInterceptionErr(err)
+				return err
 			}
 			o.mu.Lock()
 			o.currentSubnets = normalized
+			o.interceptionErr = nil
 			o.mu.Unlock()
 			log.Printf("Intercepted subnets updated in-place: %v\n", normalized)
 			return nil
@@ -797,6 +855,9 @@ func (o *Orchestrator) stopProcessorLocked() {
 	o.packetProcessor = nil
 	o.processorCancel = nil
 	o.processorDone = nil
+	if proc != nil {
+		o.interceptionErr = errors.New("traffic capture stopped")
+	}
 	svc := o.clientSideService
 	o.mu.Unlock()
 
@@ -835,6 +896,7 @@ func (o *Orchestrator) startProcessorLocked(subnets []string) error {
 
 	processor, err := factory(interceptionType, subnets, internalPort)
 	if err != nil {
+		o.setInterceptionErr(err)
 		return err
 	}
 
@@ -858,17 +920,57 @@ func (o *Orchestrator) startProcessorLocked(subnets []string) error {
 		svc.SetPacketProcessor(processor)
 	}
 
+	runErr := make(chan error, 1)
 	o.wg.Add(1)
 	go func() {
 		defer o.wg.Done()
 		defer close(procDone)
-		if err := processor.Run(procCtx); err != nil && procCtx.Err() == nil {
-			log.Printf("Packet processor stopped: %v\n", err)
+		err := processor.Run(procCtx)
+		if procCtx.Err() != nil {
+			return
 		}
+		if err == nil {
+			err = errors.New("packet processor stopped")
+		}
+		runErr <- err
+		o.mu.Lock()
+		if o.packetProcessor == processor && o.interceptionErr == nil {
+			o.interceptionErr = fmt.Errorf("traffic capture stopped: %w", err)
+			log.Printf("ERROR: traffic capture stopped, the agent is not ready: %v\n", err)
+		}
+		o.mu.Unlock()
 	}()
 
-	return nil
+	// Wait until traffic is really captured, so that the agent never reports success
+	// while services are unprotected.
+	ready := alreadyReady
+	if reporter, ok := processor.(outbound.ReadinessReporter); ok {
+		ready = reporter.Ready()
+	}
+	timer := time.NewTimer(o.interceptionStartTimeout)
+	defer timer.Stop()
+	select {
+	case <-ready:
+		o.setInterceptionErr(nil)
+		return nil
+	case err = <-runErr:
+		err = fmt.Errorf("traffic capture failed to start: %w", err)
+	case <-timer.C:
+		err = fmt.Errorf("traffic capture did not start within %v", o.interceptionStartTimeout)
+	case <-procCtx.Done():
+		err = procCtx.Err()
+	}
+	o.stopProcessorLocked()
+	o.setInterceptionErr(err)
+	return err
 }
+
+// alreadyReady is the readiness of a processor that captures traffic once it exists.
+var alreadyReady = func() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
 
 func validateSubnets(subnets []string) error {
 	for _, subnet := range subnets {

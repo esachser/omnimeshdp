@@ -33,3 +33,12 @@ type SubnetUpdater interface {
 	// removes every redirection while keeping the processor running.
 	UpdateSubnets(subnets []string) error
 }
+
+// ReadinessReporter is an optional capability of a PacketProcessor whose traffic
+// capture becomes active some time after Run starts, such as one that configures a
+// driver. A processor without it must capture traffic as soon as it is created.
+type ReadinessReporter interface {
+	// Ready is closed once traffic capture is active. If capture cannot start, Run
+	// returns an error instead.
+	Ready() <-chan struct{}
+}
