@@ -72,22 +72,22 @@ func (m *mockPacketProcessor) isCloseCalled() bool {
 
 // Mock ControlPlaneClient
 type mockControlPlaneClient struct {
-	mu                   sync.Mutex
-	connectCalled        bool
-	connectErr           error
-	registerCalled       bool
-	snapshotErr          error
-	snapshotToReturn     *omnimeshv1.ScopeSnapshot
-	reconnectSnapshot    *omnimeshv1.ScopeSnapshot
-	sendServicesCalled   bool
-	servicesSent         []model.NodeServiceInfo
-	streamUpdatesCalled  bool
-	closeCalled          bool
-	failStreamCount      int32
-	streamErrToReturn    error
-	updatesCh            chan *omnimeshv1.ScopeUpdate
-	serviceUpdatesCh     chan []model.NodeServiceInfo
-	healthReportCh       chan *omnimeshv1.HealthReport
+	mu                  sync.Mutex
+	connectCalled       bool
+	connectErr          error
+	registerCalled      bool
+	snapshotErr         error
+	snapshotToReturn    *omnimeshv1.ScopeSnapshot
+	reconnectSnapshot   *omnimeshv1.ScopeSnapshot
+	sendServicesCalled  bool
+	servicesSent        []model.NodeServiceInfo
+	streamUpdatesCalled bool
+	closeCalled         bool
+	failStreamCount     int32
+	streamErrToReturn   error
+	updatesCh           chan *omnimeshv1.ScopeUpdate
+	serviceUpdatesCh    chan []model.NodeServiceInfo
+	healthReportCh      chan *omnimeshv1.HealthReport
 }
 
 func (m *mockControlPlaneClient) Connect(ctx context.Context) error {
@@ -206,7 +206,7 @@ func (m *mockTLSProvider) GetTLSConfig() (*tls.Config, error) {
 }
 
 func (m *mockTLSProvider) GetServerTLSConfig() (*tls.Config, error) {
-	return nil, nil
+	return &tls.Config{}, nil
 }
 
 // Mock net.Listener
@@ -1476,4 +1476,3 @@ func TestOrchestratorObservabilityLifecycleAndValidation(t *testing.T) {
 		}
 	})
 }
-

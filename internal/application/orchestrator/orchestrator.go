@@ -5,6 +5,7 @@ package orchestrator
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -51,13 +52,13 @@ type Option func(*Orchestrator)
 
 // Orchestrator coordinates the startup and execution of OmnimeshDP according to spec/run-start.md.
 type Orchestrator struct {
-	configPath       string
-	config           *model.AppConfig
-	processorFactory PacketProcessorFactory
-	tlsFactory       TLSProviderFactory
-	svidFactory      WorkloadSVIDProviderFactory
-	cpClientFactory  ControlPlaneClientFactory
-	listenerOpener   ListenerOpener
+	configPath            string
+	config                *model.AppConfig
+	processorFactory      PacketProcessorFactory
+	tlsFactory            TLSProviderFactory
+	svidFactory           WorkloadSVIDProviderFactory
+	cpClientFactory       ControlPlaneClientFactory
+	listenerOpener        ListenerOpener
 	retryInterval         time.Duration
 	httpInterceptors      []outbound.HeaderInterceptor
 	authzObserver         inbound.AuthzDecisionObserver
@@ -256,9 +257,16 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	// Step 2: Connect to the Spire Agent to get a mTLS configuration.
 	log.Println("[Step 2/10] Connecting to Spire Agent to get mTLS configuration...")
+	// With SPIRE enabled, every step below must give working mTLS, or the agent stops:
+	// carrying on would send or accept mesh traffic in plain text. Setting
+	// spire.disabled is the one way to run without it, for development.
+	var serverTLS *tls.Config
 	if o.config.Spire.Disabled {
-		log.Println("[Step 2/10] Spire mTLS disabled by configuration.")
+		log.Println("[Step 2/10] WARNING: Spire mTLS disabled by configuration. Mesh traffic and the control plane connection are not encrypted, and callers are not authenticated.")
 	} else {
+		if !strings.HasPrefix(o.config.ControlPlane.Address, "https://") {
+			return fmt.Errorf("%w: control plane address %q must start with https:// while SPIRE is enabled", domain.ErrSpireConnectionFailed, o.config.ControlPlane.Address)
+		}
 		if o.tlsFactory == nil {
 			return fmt.Errorf("%w: TLS factory not configured", domain.ErrSpireConnectionFailed)
 		}
@@ -285,12 +293,26 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			}
 			svidProv, svidCloser, err := o.svidFactory(ctx, adminSocket, bundleSource, trustDomain)
 			if err != nil {
-				log.Printf("[Step 2/10] Warning: failed to connect to SPIRE Delegated Identity API: %v\n", err)
-			} else {
-				o.svidProvider = svidProv
-				o.svidCloser = svidCloser
-				log.Println("[Step 2/10] Successfully initialized Delegated Workload SVID Provider.")
+				return fmt.Errorf("%w: SPIRE Delegated Identity API: %w", domain.ErrSpireConnectionFailed, err)
 			}
+			o.svidProvider = svidProv
+			o.svidCloser = svidCloser
+			log.Println("[Step 2/10] Successfully initialized Delegated Workload SVID Provider.")
+		}
+		if o.svidProvider == nil {
+			return fmt.Errorf("%w: no SPIRE Delegated Identity API is configured, so outgoing tunnels would have no identity", domain.ErrSpireConnectionFailed)
+		}
+
+		sp, ok := provider.(outbound.ServerTLSConfigProvider)
+		if !ok {
+			return fmt.Errorf("%w: the TLS provider cannot give a server configuration", domain.ErrSpireConnectionFailed)
+		}
+		serverTLS, err = sp.GetServerTLSConfig()
+		if err == nil && serverTLS == nil {
+			err = errors.New("empty configuration")
+		}
+		if err != nil {
+			return fmt.Errorf("%w: server TLS configuration: %w", domain.ErrSpireConnectionFailed, err)
 		}
 		log.Println("[Step 2/10] Successfully obtained mTLS configuration from Spire Agent.")
 	}
@@ -344,14 +366,6 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		o.clientSideService.SetWorkloadSVIDProvider(o.svidProvider)
 	}
 
-	var serverTLS *tls.Config
-	if o.tlsProvider != nil {
-		if sp, ok := o.tlsProvider.(outbound.ServerTLSConfigProvider); ok {
-			if cfg, err := sp.GetServerTLSConfig(); err == nil {
-				serverTLS = cfg
-			}
-		}
-	}
 	o.serverSideService = proxy.NewServerSideService(o.config.Listeners.ExternalAddr, serverTLS)
 	o.serverSideService.SetNodeID(o.config.ControlPlane.NodeID)
 	if o.telemetry != nil {
