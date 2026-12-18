@@ -200,6 +200,7 @@ For a policy `P` to match a request `(caller, dest)`:
      - If `Name != "" && Name != "*"`: requires `caller.IsWorkload && caller.ServiceName == Name`.
    - **Source Labels (`Source.Labels`)**:
      - If non-empty: every `(k, v)` must match simultaneously (AND logic) against `req.SourceLabels` (if provided) or against a workload endpoint's `Labels` in `sourceLabelsByNode[{caller.Namespace, caller.ServiceName, req.SourceNodeID}]` (falling back to `sourceLabelsBySvc[{caller.Namespace, caller.ServiceName}]`). If no endpoint label set matches (or labels are unknown), the source selector does **not** match (fail-closed).
+     - **Limit (until roadmap E04-10):** `req.SourceNodeID` comes from `x-omnimesh-source-node`, which the calling agent writes and the receiver cannot verify yet. Any instance of the caller's service can name another node, an unknown node or none (which falls back to the labels of all instances). So source labels are **not** a security boundary between instances of the same service. They cannot be borrowed from another service, because the lookup is keyed by the verified caller identity.
 3. **Destination Selector (`P.Destination`) & Ports**:
    - **Namespace & Name**: `""` or `"*"` matches any; otherwise exact equality with resolved `(DestNamespace, DestServiceName)`.
    - **Destination Labels (`Destination.Labels`)**: every `(k, v)` must match `req.DestLabels` (AND logic).

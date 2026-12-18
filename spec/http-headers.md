@@ -57,7 +57,7 @@ flowchart LR
    - If the local dial fails, `hbone.Server` returns `502 Bad Gateway` immediately without attempting protocol sniffing.
 3. **HBONE Tunnel Header Addition (`x-omnimesh-source-node`)**:
    - Extend `internal/adapter/inbound/hbone/client.go` with `HeaderSourceNode = "x-omnimesh-source-node"`, populated from the calling node's `ControlPlane.NodeID` on the HBONE `CONNECT` request.
-   - `hbone.Server` reads `HeaderSourceNode` from the authenticated HBONE tunnel request (not from untrusted L7 payload headers) and populates `ConnectionMeta.SourceNodeID`.
+   - `hbone.Server` reads `HeaderSourceNode` from the authenticated HBONE tunnel request (not from untrusted L7 payload headers) and populates `ConnectionMeta.SourceNodeID`. The tunnel is authenticated, but the header value is still the caller's claim: the receiver does not verify it yet (roadmap E04-10, see `authorization.md`).
 
 ---
 
