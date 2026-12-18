@@ -49,13 +49,12 @@ func TestStartTime(t *testing.T) {
 		t.Errorf("child start time %d is not after its parent's %d", first, own)
 	}
 
-	pid := uint64(child.Process.Pid)
+	// After the process ends, Windows keeps its record, start time included, while
+	// any program still holds a handle to it, such as an antivirus scanner. The id
+	// is not reused meanwhile, so that is harmless and not checked here.
 	_ = stdin.Close()
 	if err := child.Wait(); err != nil {
 		t.Fatalf("wait for child: %v", err)
-	}
-	if got, err := StartTime(pid); err == nil && got == first {
-		t.Errorf("StartTime() of a process that ended = %d, want an error or another value", got)
 	}
 }
 

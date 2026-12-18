@@ -42,12 +42,21 @@ type WfpProcessor struct {
 	deviceHandle []windows.Handle
 	mu           sync.Mutex
 	closed       bool
+	ready        chan struct{}
+}
+
+var _ outbound.ReadinessReporter = (*WfpProcessor)(nil)
+
+// Ready is closed once the driver has accepted the whole configuration.
+func (w *WfpProcessor) Ready() <-chan struct{} {
+	return w.ready
 }
 
 // NewWfpProcessor creates a new WfpProcessor instance.
 func NewWfpProcessor(config []model.ProxyConfig) (*WfpProcessor, error) {
 	return &WfpProcessor{
 		config: config,
+		ready:  make(chan struct{}),
 	}, nil
 }
 
@@ -94,6 +103,7 @@ func (w *WfpProcessor) Run(ctx context.Context) error {
 	}
 
 	log.Println("WFP driver configuration successfully applied.")
+	close(w.ready)
 
 	<-ctx.Done()
 	return w.Close()
