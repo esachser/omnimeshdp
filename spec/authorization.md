@@ -233,9 +233,12 @@ Evaluation executes in the following strict order:
    - If isolation is `"open"`, AND `callerID.IsWorkload`, AND `callerID.Namespace == destNamespace`, AND (`engine.trustDomain == ""` || `callerID.TrustDomain == engine.trustDomain`):
      - Traffic is allowed (`AuthzReasonNamespaceOpen`), with `RequiresL7 = hasMatchingL7Deny` (still enforcing L7 `DENY` policies; fail-closed with `ReasonL7Required` if `hasMatchingL7Deny` and L7 is unavailable).
    - Cross-namespace traffic is **never** permitted by `NamespaceIsolationOpen`.
-6. **Policy-Level `DRY_RUN` Policies**:
-   - Evaluated if no `ALLOW` / `open` isolation granted access, logging `AuthzReasonDryRunPolicy`.
-7. **Default Posture by Global Mode**:
+6. **Default Posture by Global Mode** (table below).
+7. **Policy-Level `DRY_RUN` Policies (log only)**:
+   - Checked for every request that passed step 2, **after** the decision of steps 3 to 6 is made. They never change `Allowed`, `Reason`, `MatchedPolicy` or `RequiresL7`.
+   - A matching `DRY_RUN` policy is recorded in `AuthzDecision.DryRunPolicy`. If the traffic is allowed, the decision also gets `DryRun = true, WouldDeny = true`, so `authz.dry_run.would_deny` is logged and `DryRunWouldDenyTotal` grows. Traffic that is denied anyway is not reported again.
+   - A `DRY_RUN` policy with L7 `Rules` matches only at **L7**, on requests that are inspected anyway. It never forces L7 inspection, so it cannot cause `l7_required` denials. At L4 it is skipped.
+   - Purpose: test what a new deny rule would block before enforcing it.
 
 | Evaluation Outcome | `strict` (Default) | `permissive` | `dry_run` | `disabled` |
 |---|---|---|---|---|
@@ -243,8 +246,9 @@ Evaluation executes in the following strict order:
 | Explicit `DENY` Matched | **DENY** (`explicit_deny`) | **DENY** (`explicit_deny`) | **ALLOW** (`dry_run=true, would_deny=true`) | **ALLOW** (`disabled`) |
 | Explicit `ALLOW` Matched | **ALLOW** (`explicit_allow`) | **ALLOW** (`explicit_allow`) | **ALLOW** (`explicit_allow`) | **ALLOW** (`disabled`) |
 | Same-NS `open` Isolation | **ALLOW** (`namespace_open`) | **ALLOW** (`namespace_open`) | **ALLOW** (`namespace_open`) | **ALLOW** (`disabled`) |
-| Policy `DRY_RUN` Matched | **ALLOW** (`dry_run=true, dry_run_policy`) | **ALLOW** (`dry_run=true, dry_run_policy`) | **ALLOW** (`dry_run=true, dry_run_policy`) | **ALLOW** (`disabled`) |
 | No Policy Matched | **DENY** (`no_policy` / `l7_mismatch` / `l7_required`) | **ALLOW** (`permissive_default`) | **ALLOW** (`dry_run=true, would_deny=true`) | **ALLOW** (`disabled`) |
+
+A matching `DRY_RUN` policy does not appear in this table because it never changes the outcome (step 7).
 
 ---
 
@@ -350,7 +354,7 @@ Every authorization decision updates lock-free atomic counters (`Engine.Stats()`
 
 Structured audit logs emit machine-parseable fields (correlating with `trace_id` and `request_id` at L7):
 - `authz.denied` (always logged on denial)
-- `authz.dry_run.would_deny` (logged in `dry_run` mode or when a `DRY_RUN` policy matches)
+- `authz.dry_run.would_deny` (logged in `dry_run` mode, or when a `DRY_RUN` policy matches traffic that is allowed; `dry_run_policy` names it)
 - `authz.permissive.allow` (logged when `permissive` mode allows otherwise-unauthorized traffic)
 - `authz.allowed` (logged only when `authorization.audit_log_allows == true`)
 
