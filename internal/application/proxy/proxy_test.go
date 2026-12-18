@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -58,11 +59,11 @@ func (m *mockProcessor) GetIdentityByPID(pid uint64) (string, bool) {
 }
 
 type mockSVIDProvider struct {
-	mu           sync.Mutex
-	queriedPIDs  []uint64
-	tlsConfig    *tls.Config
-	spiffeID     string
-	errByPID     map[uint64]error
+	mu          sync.Mutex
+	queriedPIDs []uint64
+	tlsConfig   *tls.Config
+	spiffeID    string
+	errByPID    map[uint64]error
 }
 
 func (m *mockSVIDProvider) GetClientTLSConfigByPID(ctx context.Context, pid uint64) (*tls.Config, string, error) {
@@ -1021,4 +1022,67 @@ func TestClientSideService_Concurrent502Failover(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+// TestClientSideService_RejectsUnknownCaller checks that a connection whose calling
+// process is unknown is closed, and never tunnelled without an identity.
+func TestClientSideService_RejectsUnknownCaller(t *testing.T) {
+	var tunnels atomic.Int32
+	serverListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to listen: %v", err)
+	}
+	defer serverListener.Close()
+	go func() {
+		for {
+			conn, err := serverListener.Accept()
+			if err != nil {
+				return
+			}
+			tunnels.Add(1)
+			_ = conn.Close()
+		}
+	}()
+
+	clientListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to listen: %v", err)
+	}
+	mockProc := &mockProcessor{pktInfo: &model.OriginalPacketInfo{PID: 0, IP: 0x7f000001, Port: 8080}}
+	svidProv := &mockSVIDProvider{tlsConfig: &tls.Config{}, spiffeID: "spiffe://omnimesh.local/ns/production/sa/orders"}
+
+	router := proxy.NewRouter()
+	router.ApplySnapshot(&omnimeshv1.ScopeSnapshot{
+		Services: []*omnimeshv1.ServiceInfo{{Namespace: "production", Name: "payment-service", MeshAddr: "127.0.0.1", Port: 8080}},
+		Routes: []*omnimeshv1.RouteInfo{{
+			Namespace:   "production",
+			ServiceName: "payment-service",
+			TargetNodes: []*omnimeshv1.NodeEndpointInfo{{NodeId: "target-node", RouteName: "payment-v1", Addr: serverListener.Addr().String()}},
+		}},
+	})
+	clientService := proxy.NewClientSideService(clientListener.Addr().String(), "", mockProc)
+	clientService.SetRouter(router)
+	clientService.SetWorkloadSVIDProvider(svidProv)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = clientService.Serve(ctx, clientListener) }()
+
+	conn, err := net.Dial("tcp", clientListener.Addr().String())
+	if err != nil {
+		t.Fatalf("failed to dial client proxy: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := conn.Read(make([]byte, 64)); n > 0 || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Read() = %d bytes, %v; want the connection closed", n, err)
+	}
+	if got := tunnels.Load(); got != 0 {
+		t.Errorf("%d tunnels were opened for an unknown caller, want 0", got)
+	}
+	svidProv.mu.Lock()
+	defer svidProv.mu.Unlock()
+	if len(svidProv.queriedPIDs) != 0 {
+		t.Errorf("SPIRE was asked for PIDs %v, want none", svidProv.queriedPIDs)
+	}
 }

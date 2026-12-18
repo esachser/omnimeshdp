@@ -211,8 +211,14 @@ func (s *ClientSideService) handleConnection(ctx context.Context, localConn net.
 		return
 	}
 
-	// Retrieve SVID using PID of calling process to impersonate the service via mTLS
-	if svidProv != nil && pktInfo.PID != 0 {
+	// Retrieve SVID using PID of calling process to impersonate the service via mTLS.
+	// Without the caller's process there is no identity to present, so the connection
+	// is refused rather than sent in plain text.
+	if svidProv != nil && pktInfo.PID == 0 {
+		log.Printf("Could not identify the calling process of peer %s; closing connection\n", peerAddr)
+		return
+	}
+	if svidProv != nil {
 		tlsCfg, spiffeID, err := svidProv.GetClientTLSConfigByPID(ctx, pktInfo.PID)
 		if err != nil {
 			log.Printf("Could not retrieve SVID for caller PID %d: %v\n", pktInfo.PID, err)
