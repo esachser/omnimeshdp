@@ -106,8 +106,8 @@ const (
 	AuthzReasonUnauthenticated         AuthzReason = "unauthenticated"
 	AuthzReasonInvalidIdentity         AuthzReason = "invalid_identity"
 	AuthzReasonL7Required              AuthzReason = "l7_required"
-	// AuthzReasonDryRunPolicy is kept for compatibility. A DRY_RUN policy no longer
-	// decides traffic; see AuthzDecision.DryRunPolicy.
+	// AuthzReasonDryRunPolicy is kept for compatibility. A dry-run policy never
+	// decides traffic; see AuthzDecision.DryRunPolicy and WouldAllow.
 	AuthzReasonDryRunPolicy      AuthzReason = "dry_run_policy"
 	AuthzReasonPermissiveDefault AuthzReason = "permissive_default"
 	AuthzReasonDisabled          AuthzReason = "disabled"
@@ -238,6 +238,18 @@ type AuthzPolicy struct {
 	Rules            []AuthzRule
 	ValidFrom        *time.Time
 	ValidUntil       *time.Time
+	// DryRun marks a policy under test: it is evaluated only to log where enforcing
+	// it would change the decision, and never changes traffic.
+	DryRun bool
+}
+
+// NormalizeDryRun rewrites the legacy "dry_run" action as a deny policy marked
+// dry run.
+func (p *AuthzPolicy) NormalizeDryRun() {
+	if p.Action == AuthzActionDryRun {
+		p.Action = AuthzActionDeny
+		p.DryRun = true
+	}
 }
 
 // LocalAuthzPolicy is the JSON-serializable configuration form of an AuthorizationPolicy
@@ -252,6 +264,7 @@ type LocalAuthzPolicy struct {
 	Rules       []AuthzRule   `json:"rules,omitempty"`
 	ValidFrom   string        `json:"valid_from,omitempty"`
 	ValidUntil  string        `json:"valid_until,omitempty"`
+	DryRun      bool          `json:"dry_run,omitempty"`
 }
 
 // ToPolicy validates and converts a LocalAuthzPolicy into a domain AuthzPolicy.
@@ -321,7 +334,7 @@ func (l LocalAuthzPolicy) ToPolicy() (AuthzPolicy, error) {
 		return AuthzPolicy{}, fmt.Errorf("%w: policy %q valid_from (%s) must be <= valid_until (%s)", domain.ErrInvalidAuthzConfig, name, l.ValidFrom, l.ValidUntil)
 	}
 
-	return AuthzPolicy{
+	policy := AuthzPolicy{
 		Name:             name,
 		Namespace:        strings.TrimSpace(l.Namespace),
 		Action:           action,
@@ -331,7 +344,10 @@ func (l LocalAuthzPolicy) ToPolicy() (AuthzPolicy, error) {
 		Rules:            append([]AuthzRule(nil), l.Rules...),
 		ValidFrom:        validFrom,
 		ValidUntil:       validUntil,
-	}, nil
+		DryRun:           l.DryRun,
+	}
+	policy.NormalizeDryRun()
+	return policy, nil
 }
 
 // HTTPAuthzAttributes carries L7 HTTP or gRPC request metadata evaluated by Authorizer.AuthorizeHTTP.
@@ -373,9 +389,12 @@ type AuthzDecision struct {
 	RequiresL7    bool
 	Reason        AuthzReason
 	MatchedPolicy string
-	// DryRunPolicy names a DRY_RUN policy that matched. It never changes Allowed;
-	// WouldDeny says whether it would have denied traffic that was allowed.
-	DryRunPolicy            string
+	// DryRunPolicy names the dry-run policy that would change this decision if it
+	// were enforced. It never changes Allowed.
+	DryRunPolicy string
+	// WouldAllow says that a dry-run ALLOW policy would allow traffic that the
+	// enforced policies deny (or, in the global dry_run mode, would deny).
+	WouldAllow              bool
 	Mode                    AuthzMode
 	SourceIdentity          SPIFFEIdentity
 	ResolvedDestNamespace   string
@@ -389,6 +408,7 @@ type AuthzStats struct {
 	AllowedTotal               uint64
 	DeniedTotal                uint64
 	DryRunWouldDenyTotal       uint64
+	DryRunWouldAllowTotal      uint64
 	PermissiveAllowTotal       uint64
 	DeniedNoPolicyTotal        uint64
 	DeniedExplicitTotal        uint64
