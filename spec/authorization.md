@@ -21,7 +21,7 @@ This document specifies how **OmniMeshDP** evaluates and enforces service-to-ser
 
 The live `omnimesh.v1` protobuf contract (`agent.proto`) delivers the full RFC-0004 authorization policy model:
 
-- `AuthzPolicyInfo`: `name`, `namespace`, `action` (`"ALLOW"`, `"DENY"`, or `"DRY_RUN"`), `source`, `destination`, `destination_ports`, `rules` (`AuthzRuleInfo{http, grpc}`), `valid_from`, and `valid_until`.
+- `AuthzPolicyInfo`: `name`, `namespace`, `action` (`"ALLOW"` or `"DENY"`; the legacy `"DRY_RUN"` means `"DENY"` with `dry_run`), `source`, `destination`, `destination_ports`, `rules` (`AuthzRuleInfo{http, grpc}`), `valid_from`, `valid_until`, and `dry_run`.
 - `SelectorInfo`: `namespace`, `name`, `labels`, `spiffe_id`, and `trust_domain`.
 - `NamespaceInfo`: `name`, `cidr`, `subnets`, `isolation` (`"strict"` or `"open"`), and `labels`.
 - `ServiceInfo`: `namespace`, `name`, `protocol`, `mesh_addr`, `port`, and `selector_sets`.
@@ -39,7 +39,7 @@ OmniMeshDP receives authorization state over the persistent bidirectional `Agent
 |---|---|---|
 | `ScopeSnapshot` | `authz_policies`, `namespaces`, `services`, `routes` | Full atomic state replacement at startup (Step 5) and on control plane reconnection. |
 | `ScopeUpdate` | `type` (`ADD`, `MODIFY`, `REMOVE`), `authz_policies`, `namespaces`, `services`, `routes` | Incremental differential updates applied during steady state (Step 9). |
-| `AuthzPolicyInfo` | `name`, `namespace`, `action`, `source`, `destination`, `destination_ports`, `rules`, `valid_from`, `valid_until` | Service-to-service `ALLOW` / `DENY` / `DRY_RUN` policies scoped to the agent, including ports, L7 HTTP/gRPC rules, and temporal windows. |
+| `AuthzPolicyInfo` | `name`, `namespace`, `action`, `source`, `destination`, `destination_ports`, `rules`, `valid_from`, `valid_until`, `dry_run` | Service-to-service `ALLOW` / `DENY` policies scoped to the agent, including ports, L7 HTTP/gRPC rules, temporal windows, and the dry-run flag. |
 | `SelectorInfo` | `namespace`, `name` (`"*"` or `""` = wildcard), `labels`, `spiffe_id`, `trust_domain` | Source and destination selectors (AND logic across `labels`, plus optional exact SPIFFE ID or trust domain). |
 | `NamespaceInfo` | `name`, `isolation` (`"strict"` / `"open"`) | Controls intra-namespace default behavior when no explicit `DENY` or `ALLOW` matches. |
 | `ServiceInfo` | `namespace`, `name`, `protocol`, `mesh_addr`, `port` | Resolves `protocol` from the `x-omnimesh-real-dest` IP when the local service JSON omits it. The HBONE server refuses tunnels whose `x-omnimesh-node-service-id` is absent or unknown, and `destination_ports` match the port of the local workload that is dialed, not the port in `x-omnimesh-real-dest`. |
@@ -234,11 +234,14 @@ Evaluation executes in the following strict order:
      - Traffic is allowed (`AuthzReasonNamespaceOpen`), with `RequiresL7 = hasMatchingL7Deny` (still enforcing L7 `DENY` policies; fail-closed with `ReasonL7Required` if `hasMatchingL7Deny` and L7 is unavailable).
    - Cross-namespace traffic is **never** permitted by `NamespaceIsolationOpen`.
 6. **Default Posture by Global Mode** (table below).
-7. **Policy-Level `DRY_RUN` Policies (log only)**:
-   - Checked for every request that passed step 2, **after** the decision of steps 3 to 6 is made. They never change `Allowed`, `Reason`, `MatchedPolicy` or `RequiresL7`.
-   - A matching `DRY_RUN` policy is recorded in `AuthzDecision.DryRunPolicy`. If the traffic is allowed, the decision also gets `DryRun = true, WouldDeny = true`, so `authz.dry_run.would_deny` is logged and `DryRunWouldDenyTotal` grows. Traffic that is denied anyway is not reported again.
-   - A `DRY_RUN` policy with L7 `Rules` matches only at **L7**, on requests that are inspected anyway. It never forces L7 inspection, so it cannot cause `l7_required` denials. At L4 it is skipped.
-   - Purpose: test what a new deny rule would block before enforcing it.
+7. **Dry-Run Policies (log only)**:
+   - Any `ALLOW` or `DENY` policy can carry `dry_run: true`. Such a policy is under test: steps 3 to 6 use only the enforced policies, so it never changes `Allowed`, `Reason`, `MatchedPolicy` or `RequiresL7`. The legacy action `DRY_RUN` is read as `DENY` with `dry_run`.
+   - When dry-run policies exist, the engine also runs steps 1 to 6 as if they were enforced (the shadow decision) and compares the two. In global `dry_run` mode, "allowed" below means allowed without `WouldDeny`, that is, what strict enforcement would do.
+     - The decision allows and the shadow does not: `DryRun = true, WouldDeny = true`, `authz.dry_run.would_deny` is logged and `DryRunWouldDenyTotal` grows.
+     - The decision does not allow and the shadow does: `WouldAllow = true`, `authz.dry_run.would_allow` is logged and `DryRunWouldAllowTotal` grows. In global `dry_run` mode the decision's own `WouldDeny` is cleared, since the flagged `ALLOW` covers the traffic.
+     - In both cases `DryRunPolicy` names the dry-run policy responsible. When the two decisions agree, nothing is reported.
+   - The shadow decision's `RequiresL7` is ignored, so a dry-run policy never forces L7 inspection. Its HTTP rules are checked only on requests that are inspected anyway. At L4, a dry-run `DENY` with HTTP rules is reported as `would_deny` when L7 is unavailable, because enforced it would refuse the connection (`l7_required`).
+   - Purpose: test a new rule before enforcing it. To test a new deny rule, flag a `DENY`. To prepare default deny, run global `dry_run` mode with flagged `ALLOW` policies: each `would_allow` confirms a rule, and the remaining `would_deny` lines show the rules still missing.
 
 | Evaluation Outcome | `strict` (Default) | `permissive` | `dry_run` | `disabled` |
 |---|---|---|---|---|
@@ -248,7 +251,7 @@ Evaluation executes in the following strict order:
 | Same-NS `open` Isolation | **ALLOW** (`namespace_open`) | **ALLOW** (`namespace_open`) | **ALLOW** (`namespace_open`) | **ALLOW** (`disabled`) |
 | No Policy Matched | **DENY** (`no_policy` / `l7_mismatch` / `l7_required`) | **ALLOW** (`permissive_default`) | **ALLOW** (`dry_run=true, would_deny=true`) | **ALLOW** (`disabled`) |
 
-A matching `DRY_RUN` policy does not appear in this table because it never changes the outcome (step 7).
+Dry-run policies do not appear in this table because they never change the outcome (step 7).
 
 ---
 
@@ -319,7 +322,7 @@ For persistent HTTP/1.1 keep-alive connections and multiplexed HTTP/2 / gRPC str
 | `authorization.enforce_l7` | `AUTHZ_ENFORCE_L7` | `true` | Boolean. |
 | `authorization.trust_domain` | `AUTHZ_TRUST_DOMAIN` | `""` *(falls back to `spire.trust_domain` or `spire.server_svid` trust domain)* | Empty or valid SPIFFE trust domain (`[a-z0-9._-]+`). |
 | `authorization.audit_log_allows` | `AUTHZ_AUDIT_LOG_ALLOWS` | `false` | Boolean. |
-| `authorization.local_policies` | — | `[]` | Valid action (`allow`/`deny`/`dry_run`), valid ports `1..65535`, valid RFC 3339 timestamps (`valid_from <= valid_until`), valid HTTP header names. |
+| `authorization.local_policies` | — | `[]` | Valid action (`allow`/`deny`, or the legacy `dry_run`), optional `dry_run: true`, valid ports `1..65535`, valid RFC 3339 timestamps (`valid_from <= valid_until`), valid HTTP header names. |
 
 ### 7.2 Ports (`internal/port/inbound/authz.go` & `http_proxy.go`)
 
@@ -348,13 +351,14 @@ type HTTPForbiddenResponder interface {
 ## 8. Observability & Audit Logging (RFC-0005 Alignment)
 
 Every authorization decision updates lock-free atomic counters (`Engine.Stats()`) matching RFC-0005 §5.9:
-- `AllowedTotal`, `DeniedTotal`, `DryRunWouldDenyTotal`, `PermissiveAllowTotal`
+- `AllowedTotal`, `DeniedTotal`, `DryRunWouldDenyTotal`, `DryRunWouldAllowTotal`, `PermissiveAllowTotal`
 - Denial breakdown: `DeniedNoPolicyTotal`, `DeniedExplicitTotal`, `DeniedL7MismatchTotal`, `DeniedUnauthenticatedTotal`, `DeniedL7RequiredTotal`
 - Cached policy count: `PoliciesCached`
 
 Structured audit logs emit machine-parseable fields (correlating with `trace_id` and `request_id` at L7):
 - `authz.denied` (always logged on denial)
-- `authz.dry_run.would_deny` (logged in `dry_run` mode, or when a `DRY_RUN` policy matches traffic that is allowed; `dry_run_policy` names it)
+- `authz.dry_run.would_deny` (logged in `dry_run` mode, or when a dry-run policy would deny traffic that is allowed; `dry_run_policy` names it)
+- `authz.dry_run.would_allow` (logged when a dry-run `ALLOW` would allow traffic that is denied, or that global `dry_run` mode would deny; `dry_run_policy` names it)
 - `authz.permissive.allow` (logged when `permissive` mode allows otherwise-unauthorized traffic)
 - `authz.allowed` (logged only when `authorization.audit_log_allows == true`)
 

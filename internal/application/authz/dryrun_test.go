@@ -32,8 +32,9 @@ func allowOrdersToAPI() model.LocalAuthzPolicy {
 	}
 }
 
-// A DRY_RUN policy must only log: the decision is the one the other policies make,
-// and it reports the traffic it would deny when that traffic is allowed.
+// A legacy DRY_RUN policy is a dry-run DENY. It must only log: the decision is the
+// one the other policies make, and it reports the traffic it would deny when that
+// traffic is allowed. When the traffic is denied anyway there is nothing to report.
 func TestEngine_DryRunPolicyOnlyLogs(t *testing.T) {
 	httpRule := model.AuthzRule{HTTP: &model.HTTPAuthzRule{PathPrefixes: []string{"/admin"}}}
 	tests := []struct {
@@ -50,7 +51,7 @@ func TestEngine_DryRunPolicyOnlyLogs(t *testing.T) {
 		{
 			name:        "alone in strict mode, default deny still applies",
 			cfg:         model.AuthorizationConfig{Mode: "strict", LocalPolicies: []model.LocalAuthzPolicy{dryRunTestPolicy()}},
-			wantAllowed: false, wantReason: model.AuthzReasonNoPolicy, wantDryRun: dryRunPolicy,
+			wantAllowed: false, wantReason: model.AuthzReasonNoPolicy,
 		},
 		{
 			name:        "with an allow, it reports what it would deny",
@@ -65,7 +66,7 @@ func TestEngine_DryRunPolicyOnlyLogs(t *testing.T) {
 				Source:      model.AuthzSelector{Namespace: "prod", Name: "orders"},
 				Destination: model.AuthzSelector{Namespace: "prod", Name: "*"},
 			}}},
-			wantAllowed: false, wantReason: model.AuthzReasonExplicitDeny, wantMatched: "prod/deny-orders", wantDryRun: dryRunPolicy,
+			wantAllowed: false, wantReason: model.AuthzReasonExplicitDeny, wantMatched: "prod/deny-orders",
 		},
 		{
 			name: "with an open namespace, it reports what it would deny",
@@ -79,11 +80,14 @@ func TestEngine_DryRunPolicyOnlyLogs(t *testing.T) {
 			wantAllowed: true, wantReason: model.AuthzReasonPermissiveDefault, wantWouldDeny: true, wantDryRun: dryRunPolicy,
 		},
 		{
+			// Enforced, a deny with HTTP rules refuses what it cannot inspect, so the
+			// connection is reported, but it is still not inspected.
 			name: "with HTTP rules on a TCP service, it does not force inspection",
 			cfg: model.AuthorizationConfig{Mode: "strict", EnforceL7: true,
 				LocalPolicies: []model.LocalAuthzPolicy{dryRunTestPolicy(httpRule), allowOrdersToAPI()}},
 			req:         model.AuthzRequest{DestProtocol: "tcp", InboundL7Available: true},
 			wantAllowed: true, wantReason: model.AuthzReasonExplicitAllow, wantMatched: "prod/allow-orders",
+			wantWouldDeny: true, wantDryRun: dryRunPolicy,
 		},
 		{
 			name: "with HTTP rules on a TCP service in permissive mode, it does not force inspection",

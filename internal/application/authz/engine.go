@@ -249,6 +249,7 @@ type compiledPolicy struct {
 	ports      []int
 	rules      []compiledRule
 	hasL7      bool
+	dryRun     bool
 	validFrom  *time.Time
 	validUntil *time.Time
 }
@@ -307,9 +308,15 @@ type compiledServiceMeta struct {
 }
 
 type authzSnapshot struct {
-	deny               policyBuckets
-	allow              policyBuckets
-	dryRun             policyBuckets
+	// deny and allow hold the enforced policies.
+	deny  policyBuckets
+	allow policyBuckets
+	// dryRunDeny and dryRunAllow hold the policies marked dry run.
+	dryRunDeny  policyBuckets
+	dryRunAllow policyBuckets
+	// shadow is this snapshot with the dry-run policies enforced too, or nil when
+	// there are none. It is used only to report what they would change.
+	shadow             *authzSnapshot
 	namespaceIsolation map[string]model.NamespaceIsolation
 	servicesByIP       map[string]compiledServiceMeta
 	servicesByID       map[serviceKey]compiledServiceMeta
@@ -378,6 +385,7 @@ type Engine struct {
 	allowedTotal               atomic.Uint64
 	deniedTotal                atomic.Uint64
 	dryRunWouldDenyTotal       atomic.Uint64
+	dryRunWouldAllowTotal      atomic.Uint64
 	permissiveAllowTotal       atomic.Uint64
 	deniedNoPolicyTotal        atomic.Uint64
 	deniedExplicitTotal        atomic.Uint64
@@ -535,7 +543,8 @@ func compileSnapshot(state *rawAuthzState) *authzSnapshot {
 	snap := &authzSnapshot{
 		deny:               newPolicyBuckets(),
 		allow:              newPolicyBuckets(),
-		dryRun:             newPolicyBuckets(),
+		dryRunDeny:         newPolicyBuckets(),
+		dryRunAllow:        newPolicyBuckets(),
 		namespaceIsolation: make(map[string]model.NamespaceIsolation),
 		servicesByIP:       make(map[string]compiledServiceMeta),
 		servicesByID:       make(map[serviceKey]compiledServiceMeta),
@@ -546,18 +555,29 @@ func compileSnapshot(state *rawAuthzState) *authzSnapshot {
 		return snap
 	}
 
+	shadowDeny, shadowAllow := newPolicyBuckets(), newPolicyBuckets()
+	hasDryRun := false
 	addCompiled := func(cp *compiledPolicy) {
 		if cp == nil {
 			return
 		}
 		snap.policyCount++
-		switch cp.action {
-		case model.AuthzActionDeny:
+		deny := cp.action == model.AuthzActionDeny
+		switch {
+		case cp.dryRun && deny:
+			snap.dryRunDeny.add(cp)
+		case cp.dryRun:
+			snap.dryRunAllow.add(cp)
+		case deny:
 			snap.deny.add(cp)
-		case model.AuthzActionDryRun:
-			snap.dryRun.add(cp)
 		default:
 			snap.allow.add(cp)
+		}
+		hasDryRun = hasDryRun || cp.dryRun
+		if deny {
+			shadowDeny.add(cp)
+		} else {
+			shadowAllow.add(cp)
 		}
 	}
 
@@ -577,7 +597,8 @@ func compileSnapshot(state *rawAuthzState) *authzSnapshot {
 
 	snap.deny.sortAll()
 	snap.allow.sortAll()
-	snap.dryRun.sortAll()
+	snap.dryRunDeny.sortAll()
+	snap.dryRunAllow.sortAll()
 
 	for name, ns := range state.namespaces {
 		if ns == nil {
@@ -627,6 +648,13 @@ func compileSnapshot(state *rawAuthzState) *authzSnapshot {
 		}
 	}
 
+	if hasDryRun {
+		shadowDeny.sortAll()
+		shadowAllow.sortAll()
+		shadow := *snap
+		shadow.deny, shadow.allow = shadowDeny, shadowAllow
+		snap.shadow = &shadow
+	}
 	return snap
 }
 
@@ -654,17 +682,20 @@ func protoPolicyToModel(ap *omnimeshv1.AuthzPolicyInfo) (model.AuthzPolicy, bool
 		return model.AuthzPolicy{}, false
 	}
 
-	return model.AuthzPolicy{
+	policy := model.AuthzPolicy{
 		Name:             ap.Name,
 		Namespace:        ap.Namespace,
 		Action:           action,
+		DryRun:           ap.GetDryRun(),
 		Source:           protoSelectorToModel(ap.Source),
 		Destination:      protoSelectorToModel(ap.Destination),
 		DestinationPorts: protoPortsToModel(ap.DestinationPorts),
 		Rules:            protoRulesToModel(ap.Rules),
 		ValidFrom:        validFrom,
 		ValidUntil:       validUntil,
-	}, true
+	}
+	policy.NormalizeDryRun()
+	return policy, true
 }
 
 func protoSelectorToModel(sel *omnimeshv1.SelectorInfo) model.AuthzSelector {
@@ -755,6 +786,7 @@ func compileDomainPolicy(p model.AuthzPolicy) *compiledPolicy {
 		namespace:  p.Namespace,
 		fullName:   fullName,
 		action:     p.Action,
+		dryRun:     p.DryRun,
 		source:     compileSelector(p.Source),
 		dest:       destSel,
 		ports:      slices.Clone(p.DestinationPorts),
@@ -876,6 +908,7 @@ func (e *Engine) Stats() model.AuthzStats {
 		AllowedTotal:               e.allowedTotal.Load(),
 		DeniedTotal:                e.deniedTotal.Load(),
 		DryRunWouldDenyTotal:       e.dryRunWouldDenyTotal.Load(),
+		DryRunWouldAllowTotal:      e.dryRunWouldAllowTotal.Load(),
 		PermissiveAllowTotal:       e.permissiveAllowTotal.Load(),
 		DeniedNoPolicyTotal:        e.deniedNoPolicyTotal.Load(),
 		DeniedExplicitTotal:        e.deniedExplicitTotal.Load(),
@@ -897,6 +930,18 @@ func (e *Engine) evaluate(ctx context.Context, req model.AuthzRequest) model.Aut
 		snap = compileSnapshot(nil)
 	}
 
+	// The decision comes from the enforced policies only. Dry-run policies take part
+	// in a second, shadow decision that is only compared with it and logged.
+	decision := e.decide(snap, req)
+	if snap.shadow != nil && e.mode != model.AuthzModeDisabled {
+		decision = e.compareShadow(snap, req, decision, e.decide(snap.shadow, req))
+	}
+	e.finalizeDecision(ctx, req, decision, evalStart)
+	return decision
+}
+
+// decide evaluates req against the policies of snap, without recording anything.
+func (e *Engine) decide(snap *authzSnapshot, req model.AuthzRequest) model.AuthzDecision {
 	destNS, destName, destProto, destPort := resolveDestinationMeta(snap, req)
 	effectiveProto := model.NormalizeProtocol(destProto)
 
@@ -910,34 +955,23 @@ func (e *Engine) evaluate(ctx context.Context, req model.AuthzRequest) model.Aut
 			ResolvedDestServiceName: destName,
 			ResolvedProtocol:        destProto,
 		}
-		e.finalizeDecision(ctx, req, decision, evalStart)
 		return decision
 	}
 
 	// 2. Identity verification and SPIFFE URI parsing.
 	if !req.CallerVerified && !e.allowUnverified {
 		decision := e.modeOutcomeForDenied(model.AuthzReasonUnauthenticated, "", model.SPIFFEIdentity{}, destNS, destName, destProto)
-		e.finalizeDecision(ctx, req, decision, evalStart)
 		return decision
 	}
 
 	callerID, ok := model.ParseSPIFFEIdentity(req.CallerIdentity)
 	if !ok {
 		decision := e.modeOutcomeForDenied(model.AuthzReasonInvalidIdentity, "", model.SPIFFEIdentity{}, destNS, destName, destProto)
-		e.finalizeDecision(ctx, req, decision, evalStart)
 		return decision
 	}
 
 	now := e.nowFn()
 	l7Available := e.enforceL7 && req.InboundL7Available && effectiveProto != model.ProtocolTCP
-
-	// finish records a decision made by the enforcing policies. DRY_RUN policies are
-	// checked only here, so they can log what they would deny but never change it.
-	finish := func(decision model.AuthzDecision) model.AuthzDecision {
-		decision = e.applyDryRunPolicies(snap, callerID, req, destNS, destName, destPort, now, decision)
-		e.finalizeDecision(ctx, req, decision, evalStart)
-		return decision
-	}
 
 	// 3. Explicit DENY policies (evaluated first).
 	hasMatchingL7Deny := false
@@ -969,7 +1003,7 @@ func (e *Engine) evaluate(ctx context.Context, req model.AuthzRequest) model.Aut
 				ResolvedProtocol:        destProto,
 			}
 		}
-		return finish(decision)
+		return decision
 	}
 
 	// 4. Explicit ALLOW policies.
@@ -995,7 +1029,7 @@ func (e *Engine) evaluate(ctx context.Context, req model.AuthzRequest) model.Aut
 			ResolvedDestServiceName: destName,
 			ResolvedProtocol:        destProto,
 		}
-		return finish(decision)
+		return decision
 	}
 
 	// 5. Namespace isolation ("open" permits same-namespace, same-trust-domain traffic).
@@ -1013,7 +1047,7 @@ func (e *Engine) evaluate(ctx context.Context, req model.AuthzRequest) model.Aut
 				ResolvedDestServiceName: destName,
 				ResolvedProtocol:        destProto,
 			}
-			return finish(decision)
+			return decision
 		}
 	}
 
@@ -1025,7 +1059,7 @@ func (e *Engine) evaluate(ctx context.Context, req model.AuthzRequest) model.Aut
 		reason = model.AuthzReasonL7Mismatch
 	}
 	decision := e.modeOutcomeForDenied(reason, "", callerID, destNS, destName, destProto)
-	return finish(decision)
+	return decision
 }
 
 func resolveDestinationMeta(snap *authzSnapshot, req model.AuthzRequest) (ns, name, proto string, port int) {
@@ -1194,58 +1228,65 @@ func (e *Engine) findAllowMatch(
 	return matched, requiresL7
 }
 
-// applyDryRunPolicies records a matching DRY_RUN policy on a decision that the
-// enforcing policies already made. It never changes whether traffic is allowed: it
-// only marks allowed traffic that the policy would deny, which is then logged and
-// counted.
-func (e *Engine) applyDryRunPolicies(
-	snap *authzSnapshot,
-	caller model.SPIFFEIdentity,
-	req model.AuthzRequest,
-	destNS, destName string,
-	destPort int,
-	now time.Time,
-	decision model.AuthzDecision,
-) model.AuthzDecision {
-	matched := e.findDryRunMatch(snap, caller, req, destNS, destName, destPort, now)
-	if matched == nil {
-		return decision
+// compareShadow reports on actual what the dry-run policies would change, by
+// comparing it with shadow, the decision made with them enforced. It never changes
+// whether actual allows the traffic, nor whether it needs L7 inspection. In the
+// global dry_run mode, where everything is allowed, it compares what strict
+// enforcement would do.
+func (e *Engine) compareShadow(snap *authzSnapshot, req model.AuthzRequest, actual, shadow model.AuthzDecision) model.AuthzDecision {
+	enforced := func(d model.AuthzDecision) bool { return d.Allowed && !d.WouldDeny }
+	switch {
+	case enforced(actual) && !enforced(shadow):
+		actual.DryRun = true
+		actual.WouldDeny = true
+		actual.DryRunPolicy = e.dryRunCulprit(snap, req, shadow, &snap.dryRunDeny, &snap.dryRunAllow)
+	case !enforced(actual) && enforced(shadow):
+		actual.WouldAllow = true
+		actual.DryRunPolicy = e.dryRunCulprit(snap, req, shadow, &snap.dryRunAllow)
+		if actual.Allowed {
+			// Global dry_run mode: the flagged ALLOW would cover this traffic.
+			actual.DryRun = true
+			actual.WouldDeny = false
+		}
 	}
-	decision.DryRunPolicy = matched.fullName
-	if decision.Allowed {
-		decision.DryRun = true
-		decision.WouldDeny = true
-	}
-	return decision
+	return actual
 }
 
-func (e *Engine) findDryRunMatch(
-	snap *authzSnapshot,
-	caller model.SPIFFEIdentity,
-	req model.AuthzRequest,
-	destNS, destName string,
-	destPort int,
-	now time.Time,
-) *compiledPolicy {
-	var matched *compiledPolicy
-	visitBucketList := func(list []*compiledPolicy) bool {
+// dryRunCulprit names the dry-run policy that changed the shadow decision: the one
+// that decided it, or else the first one that matches the request, looking in each
+// group of candidates in turn.
+func (e *Engine) dryRunCulprit(snap *authzSnapshot, req model.AuthzRequest, shadow model.AuthzDecision, candidates ...*policyBuckets) string {
+	destNS, destName, _, destPort := resolveDestinationMeta(snap, req)
+	callerID, ok := model.ParseSPIFFEIdentity(req.CallerIdentity)
+	if !ok {
+		return ""
+	}
+	now := e.nowFn()
+	name := ""
+	visit := func(list []*compiledPolicy) bool {
 		for _, p := range list {
-			if !p.isActive(now) || !p.matchesL4(snap, caller, req, destNS, destName, destPort, e.trustDomain) {
+			if !p.isActive(now) || !p.matchesL4(snap, callerID, req, destNS, destName, destPort, e.trustDomain) {
 				continue
 			}
-			// HTTP rules are checked only on requests that are inspected anyway: a
-			// dry-run policy must never require inspection, which could refuse traffic.
-			if p.hasL7 && (req.Layer != model.AuthzLayerL7 || !p.matchesL7(req.HTTP)) {
+			if req.Layer == model.AuthzLayerL7 && p.hasL7 && !p.matchesL7(req.HTTP) {
 				continue
 			}
-			matched = p
-			return true
+			if name == "" || p.fullName == shadow.MatchedPolicy {
+				name = p.fullName
+			}
+			if p.fullName == shadow.MatchedPolicy {
+				return true
+			}
 		}
 		return false
 	}
-
-	visitPolicyBuckets(&snap.dryRun, destNS, destName, visitBucketList)
-	return matched
+	for _, group := range candidates {
+		visitPolicyBuckets(group, destNS, destName, visit)
+		if name != "" {
+			break
+		}
+	}
+	return name
 }
 
 func visitPolicyBuckets(b *policyBuckets, destNS, destName string, fn func([]*compiledPolicy) bool) {
@@ -1513,6 +1554,9 @@ func (e *Engine) finalizeDecision(ctx context.Context, req model.AuthzRequest, d
 	if !evalStart.IsZero() {
 		decision.EvaluationDuration = time.Since(evalStart)
 	}
+	if decision.WouldAllow {
+		e.dryRunWouldAllowTotal.Add(1)
+	}
 	if decision.Allowed {
 		e.allowedTotal.Add(1)
 		if decision.DryRun && decision.WouldDeny {
@@ -1560,11 +1604,21 @@ func (e *Engine) emitAuditLog(req model.AuthzRequest, decision model.AuthzDecisi
 		reqPath = req.HTTP.Path
 	}
 
+	if decision.WouldAllow {
+		log.Printf("[Authz] event=authz.dry_run.would_allow layer=%s mode=%s allowed=%v reason=%s policy=%q dry_run_policy=%q caller=%q verified=%v source_node=%q dest_service=%q dest_port=%d method=%s path=%q trace_id=%s request_id=%s\n",
+			req.Layer, decision.Mode, decision.Allowed, decision.Reason, decision.MatchedPolicy, decision.DryRunPolicy,
+			req.CallerIdentity, req.CallerVerified, req.SourceNodeID, destSvc, req.DestPort,
+			method, reqPath, traceID, requestID)
+	}
+
 	if !decision.Allowed {
 		log.Printf("[Authz] event=authz.denied layer=%s mode=%s reason=%s policy=%q caller=%q verified=%v source_node=%q dest_service=%q dest_port=%d method=%s path=%q trace_id=%s request_id=%s\n",
 			req.Layer, decision.Mode, decision.Reason, decision.MatchedPolicy,
 			req.CallerIdentity, req.CallerVerified, req.SourceNodeID, destSvc, req.DestPort,
 			method, reqPath, traceID, requestID)
+		return
+	}
+	if decision.WouldAllow {
 		return
 	}
 
