@@ -79,7 +79,7 @@ Given an intercepted connection targeting `(destIP, destPort)` and an optional s
 
 1. Look up `compiledServicePlan` for `destIP`.
 2. If no service matches `destIP`:
-   - If a legacy/explicit fallback `defaultTargetHost` is configured and non-empty, preserve fallback behavior (`TargetHost = defaultTargetHost`, `RealDest = destIP:destPort`, no retries).
+   - If a legacy/explicit fallback `defaultTargetHost` is configured and non-empty, preserve fallback behavior (`TargetHost = defaultTargetHost`, `RealDest = destIP:destPort`, no retries). The tunnel then carries no service id, so a receiving agent refuses it; the fallback only works with a peer that predates this rule.
    - Otherwise, return `ErrNoRoute`.
 3. If the service exists but has zero eligible (non-`UNHEALTHY`, non-`DRAINING`) endpoints, return `ErrNoHealthyEndpoints`.
 
@@ -133,7 +133,7 @@ If the Control Plane delivers multiple `TrafficPolicyInfo` resources targeting t
 ### 5.1 Why `502` Is Safe to Retry at L4
 
 In OmniMesh's HBONE server (`internal/adapter/inbound/hbone/server.go`), when a remote agent receives an HTTP/2 `CONNECT` request:
-1. It resolves `x-omnimesh-node-service-id` (or `x-omnimesh-real-dest`) and dials the local service over TCP.
+1. It resolves `x-omnimesh-node-service-id` and dials that locally registered service over TCP. It never dials the address in `x-omnimesh-real-dest`, which comes from the caller; an unknown or missing service id gets **`404 Not Found`**.
 2. If that local dial fails, the remote agent immediately responds with **`502 Bad Gateway`** and terminates the stream — **never sending `200 OK`**.
 3. On the client side (`internal/adapter/inbound/hbone/client.go`), bidirectional streaming (`io.Copy` from `localConn`) **only begins after `200 OK` is received**.
 

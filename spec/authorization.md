@@ -42,7 +42,7 @@ OmniMeshDP receives authorization state over the persistent bidirectional `Agent
 | `AuthzPolicyInfo` | `name`, `namespace`, `action`, `source`, `destination`, `destination_ports`, `rules`, `valid_from`, `valid_until` | Service-to-service `ALLOW` / `DENY` / `DRY_RUN` policies scoped to the agent, including ports, L7 HTTP/gRPC rules, and temporal windows. |
 | `SelectorInfo` | `namespace`, `name` (`"*"` or `""` = wildcard), `labels`, `spiffe_id`, `trust_domain` | Source and destination selectors (AND logic across `labels`, plus optional exact SPIFFE ID or trust domain). |
 | `NamespaceInfo` | `name`, `isolation` (`"strict"` / `"open"`) | Controls intra-namespace default behavior when no explicit `DENY` or `ALLOW` matches. |
-| `ServiceInfo` | `namespace`, `name`, `protocol`, `mesh_addr`, `port` | Resolves `(namespace, service_name, protocol)` from `x-omnimesh-real-dest` IP when `x-omnimesh-node-service-id` is absent or local service JSON omits `protocol`. |
+| `ServiceInfo` | `namespace`, `name`, `protocol`, `mesh_addr`, `port` | Resolves `protocol` from the `x-omnimesh-real-dest` IP when the local service JSON omits it. The HBONE server refuses tunnels whose `x-omnimesh-node-service-id` is absent or unknown, and `destination_ports` match the port of the local workload that is dialed, not the port in `x-omnimesh-real-dest`. |
 | `RouteInfo` | `namespace`, `service_name`, `target_nodes[]` (`node_id`, `labels`) | Supplies source workload labels (`Source.Labels`) indexed by `(namespace, service_name, node_id)` with fallback to `(namespace, service_name)`. |
 
 ### Control Plane Lifecycle Guarantees

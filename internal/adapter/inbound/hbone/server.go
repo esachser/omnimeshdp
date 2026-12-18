@@ -413,7 +413,8 @@ func (s *Server) wrapTLSConfigForMetrics(base *tls.Config) *tls.Config {
 	return cloned
 }
 
-// ServeHTTP handles incoming HTTP/2 requests, expecting CONNECT with x-omnimesh-service-id or x-omnimesh-real-dest.
+// ServeHTTP handles incoming HTTP/2 CONNECT requests. x-omnimesh-node-service-id must name
+// a service registered on this node; it is the only destination the server dials.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	metrics, tracer := s.telemetryRecorders()
 	connStart := time.Now()
@@ -435,15 +436,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	realDest := r.Header.Get(HeaderRealDest)
 	sourceNodeID := r.Header.Get(HeaderSourceNode)
 
-	destAddr := realDest
-	var resolvedSvc model.NodeServiceInfo
-	if nodeServiceID != "" {
-		if svc, ok := s.ResolveService(nodeServiceID); ok {
-			if resolvedAddr := svc.Address(); resolvedAddr != "" {
-				destAddr = resolvedAddr
-				resolvedSvc = svc
-			}
-		}
+	// Only services registered on this node are dialed. The intercepted address in
+	// x-omnimesh-real-dest comes from the caller, so it is used for logs and service
+	// lookup, never as a destination: otherwise the node would relay to any address.
+	var destAddr string
+	resolvedSvc, ok := s.ResolveService(nodeServiceID)
+	if ok {
+		destAddr = resolvedSvc.Address()
 	}
 
 	if destAddr == "" {
@@ -455,7 +454,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				model.MetricAttribute{Key: outbound.MetricAttrResult, Value: "error"},
 			)
 		}
-		http.Error(w, "Missing x-omnimesh-real-dest or resolvable x-omnimesh-node-service-id header", http.StatusBadRequest)
+		log.Printf("Proxy HBONE server refused a tunnel to unregistered service %q (realDest=%q) from %s\n", nodeServiceID, realDest, r.RemoteAddr)
+		http.Error(w, "Unknown x-omnimesh-node-service-id: no such service is registered on this node", http.StatusNotFound)
 		return
 	}
 
@@ -495,13 +495,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	authorizer := s.authorizer
 	s.cfgMu.RUnlock()
 
-	destMeshIP, destPort := parseHostPort(realDest)
-	if destPort == 0 && resolvedSvc.Port > 0 {
-		destPort = resolvedSvc.Port
-	}
-	if destPort == 0 {
-		_, destPort = parseHostPort(destAddr)
-	}
+	// Port rules apply to the port of the workload that is dialed, as in other meshes.
+	// The port in x-omnimesh-real-dest is the caller's claim, so it is not used.
+	destMeshIP, _ := parseHostPort(realDest)
+	_, destPort := parseHostPort(destAddr)
 
 	inboundL7Available := false
 	if l7Checker, ok := httpBridge.(interface{ InboundL7Enabled() bool }); ok {

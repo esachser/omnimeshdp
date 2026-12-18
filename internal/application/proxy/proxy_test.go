@@ -194,6 +194,9 @@ func TestClientSideService_ImpersonatesCallingProcessByPID(t *testing.T) {
 	serverAddr := serverListener.Addr().String()
 
 	serverService := proxy.NewServerSideService(serverAddr, serverTLS)
+	serverService.SetServices([]model.NodeServiceInfo{
+		{Namespace: "production", Name: "payment-service", ID: "payment-v1", Host: "127.0.0.1", Port: int(echoPort)},
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
