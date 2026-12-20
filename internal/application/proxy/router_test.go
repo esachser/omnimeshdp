@@ -883,4 +883,25 @@ func BenchmarkResolveRouteIPv4_WeightedTrafficRules(b *testing.B) {
 	})
 }
 
-
+// The resolved route carries the identity the destination must present (E04-3).
+func TestRouter_ResolvedRouteCarriesServiceSPIFFEID(t *testing.T) {
+	const id = "spiffe://omnimesh.local/ns/default/sa/product-service"
+	router := proxy.NewRouter()
+	router.ApplySnapshot(&omnimeshv1.ScopeSnapshot{
+		Services: []*omnimeshv1.ServiceInfo{
+			{Namespace: "default", Name: "product-service", MeshAddr: "10.10.10.50", Port: 8080, SpiffeId: id},
+		},
+		Routes: []*omnimeshv1.RouteInfo{
+			{Namespace: "default", ServiceName: "product-service", TargetNodes: []*omnimeshv1.NodeEndpointInfo{
+				{NodeId: "node-2", Addr: "192.168.1.102:15008"},
+			}},
+		},
+	})
+	route := router.ResolveRoute("10.10.10.50", 8080, "fallback:15008")
+	if route == nil || route.SPIFFEID != id {
+		t.Fatalf("route = %+v, want SPIFFEID %q", route, id)
+	}
+	if fallback := router.ResolveRoute("10.99.99.99", 9000, "fallback:15008"); fallback != nil && fallback.SPIFFEID != "" {
+		t.Errorf("an unknown destination got identity %q", fallback.SPIFFEID)
+	}
+}

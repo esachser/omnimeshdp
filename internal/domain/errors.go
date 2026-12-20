@@ -21,6 +21,22 @@ var (
 	// ErrTunnelFailed indicates failure to establish an HBONE overlay tunnel.
 	ErrTunnelFailed = errors.New("failed to establish HBONE tunnel")
 
+	// ErrDestinationIdentityUnknown means an mTLS tunnel was requested without the
+	// destination service's SPIFFE ID, so the receiving agent could not be verified.
+	ErrDestinationIdentityUnknown = errors.New("destination service identity unknown")
+
+	// ErrDestinationIdentityMismatch means the receiving agent did not present the
+	// destination service's SPIFFE ID.
+	ErrDestinationIdentityMismatch = errors.New("destination did not present the service's identity")
+
+	// ErrNoServiceForSNI means the receiving agent has no local service whose
+	// process holds the identity the caller asked for.
+	ErrNoServiceForSNI = errors.New("no local service holds the requested identity")
+
+	// ErrNoTrustBundle means mTLS was requested without a trust bundle to verify
+	// the peer with.
+	ErrNoTrustBundle = errors.New("no trust bundle to verify the peer")
+
 	// ErrInvalidDestination indicates missing or malformed real destination header.
 	ErrInvalidDestination = errors.New("invalid or missing destination header")
 
@@ -42,15 +58,15 @@ var (
 	ErrRetriesExhausted     = errors.New("routing retries exhausted")
 
 	// Startup step errors per spec/run-start.md
-	ErrConfigLoadFailed             = errors.New("step 1 failed: could not load configuration")
-	ErrSpireConnectionFailed        = errors.New("step 2 failed: could not connect to spire agent for mTLS")
+	ErrConfigLoadFailed      = errors.New("step 1 failed: could not load configuration")
+	ErrSpireConnectionFailed = errors.New("step 2 failed: could not connect to spire agent for mTLS")
 	// ErrNodeIdentityMismatch means the agent's own SVID is not the identity of its
 	// configured node id, so the control plane would refuse it (RFC-0007).
 	ErrNodeIdentityMismatch = errors.New("step 2 failed: the agent's SVID does not name its node id")
 	// ErrInvalidNodeID means the configured node id cannot be part of a SPIFFE ID.
 	ErrInvalidNodeID = errors.New("invalid node id")
 	// ErrInvalidNodeIdentityTemplate means control_plane.node_spiffe_id_template is unusable.
-	ErrInvalidNodeIdentityTemplate = errors.New("invalid node SPIFFE ID template")
+	ErrInvalidNodeIdentityTemplate  = errors.New("invalid node SPIFFE ID template")
 	ErrPortBindFailed               = errors.New("step 3 failed: could not open internal/external ports")
 	ErrControlPlaneConnectionFailed = errors.New("step 4 failed: could not connect to control plane")
 	ErrInitialScopeSnapshotFailed   = errors.New("step 5 failed: could not receive initial scope snapshot")
@@ -119,4 +135,3 @@ func (e *TunnelStatusError) Is(target error) bool {
 	}
 	return false
 }
-

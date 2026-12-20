@@ -19,12 +19,14 @@ import (
 	omnimeshv1 "github.com/esachser/omnimeshcontrol/api/gen/omnimesh/v1"
 	adaptergrpc "github.com/esachser/omnimeshdp/internal/adapter/outbound/grpc"
 	"github.com/esachser/omnimeshdp/internal/adapter/outbound/oteltelemetry"
+	"github.com/esachser/omnimeshdp/internal/adapter/outbound/procinfo"
 	"github.com/esachser/omnimeshdp/internal/adapter/outbound/spiffe"
 	"github.com/esachser/omnimeshdp/internal/application/agent"
 	"github.com/esachser/omnimeshdp/internal/application/authz"
 	"github.com/esachser/omnimeshdp/internal/application/httpproxy"
 	"github.com/esachser/omnimeshdp/internal/application/proxy"
 	"github.com/esachser/omnimeshdp/internal/application/service"
+	"github.com/esachser/omnimeshdp/internal/application/serviceidentity"
 	"github.com/esachser/omnimeshdp/internal/domain"
 	"github.com/esachser/omnimeshdp/internal/domain/model"
 	"github.com/esachser/omnimeshdp/internal/port/inbound"
@@ -65,6 +67,9 @@ type Orchestrator struct {
 	telemetry             outbound.TelemetryProvider
 	telemetryOwned        bool
 	metricsListenerOpener ListenerOpener
+	// listeningProcesses finds the process behind a local service's port, whose
+	// SVID the agent presents to callers of that service.
+	listeningProcesses outbound.ListeningProcessFinder
 	// interceptionStartTimeout bounds how long startup waits for traffic capture.
 	interceptionStartTimeout time.Duration
 
@@ -185,6 +190,14 @@ func WithWorkloadSVIDProvider(provider outbound.WorkloadSVIDProvider) Option {
 func WithControlPlaneClientFactory(fn ControlPlaneClientFactory) Option {
 	return func(o *Orchestrator) {
 		o.cpClientFactory = fn
+	}
+}
+
+// WithListeningProcessFinder replaces how the agent finds the process listening
+// on a local service's port.
+func WithListeningProcessFinder(finder outbound.ListeningProcessFinder) Option {
+	return func(o *Orchestrator) {
+		o.listeningProcesses = finder
 	}
 }
 
@@ -450,6 +463,20 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	o.serverSideService = proxy.NewServerSideService(o.config.Listeners.ExternalAddr, serverTLS)
 	o.serverSideService.SetNodeID(o.config.ControlPlane.NodeID)
+	if serverTLS != nil {
+		// Answer as the destination service, never as the node (RFC-0007, E04-3).
+		certs, ok := o.svidProvider.(outbound.WorkloadCertificateProvider)
+		if !ok {
+			_ = intLn.Close()
+			_ = extLn.Close()
+			return fmt.Errorf("%w: the SVID provider cannot give service certificates", domain.ErrSpireConnectionFailed)
+		}
+		finder := o.listeningProcesses
+		if finder == nil {
+			finder = procinfo.ListenerFinder{}
+		}
+		o.serverSideService.SetServiceCertificates(serviceidentity.NewResolver(finder, certs))
+	}
 	if o.telemetry != nil {
 		o.serverSideService.SetTelemetry(o.telemetry)
 	}

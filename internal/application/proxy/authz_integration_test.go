@@ -51,7 +51,7 @@ func startAuthzMTLSHarness(
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	clientTLS, serverTLS := setupTestMTLS(t, callerSPIFFEID, "spiffe://omnimesh.local/ns/omnimesh-system/sa/node-b")
+	clientTLS, serverTLS := setupTestMTLS(t, callerSPIFFEID, "spiffe://omnimesh.local/ns/prod/sa/api")
 
 	engine, err := authz.NewEngine(authzCfg, authz.WithTrustDomain("omnimesh.local"))
 	if err != nil {
@@ -128,7 +128,7 @@ func startAuthzMTLSHarness(
 
 	snap := &omnimeshv1.ScopeSnapshot{
 		Services: []*omnimeshv1.ServiceInfo{
-			{Namespace: "prod", Name: "api", MeshAddr: meshIPStr, Port: 8080, Protocol: svcProto},
+			{Namespace: "prod", Name: "api", MeshAddr: meshIPStr, Port: 8080, Protocol: svcProto, SpiffeId: "spiffe://omnimesh.local/ns/prod/sa/api"},
 		},
 		Routes: []*omnimeshv1.RouteInfo{
 			{Namespace: "prod", ServiceName: "api", TargetNodes: targetNodes},

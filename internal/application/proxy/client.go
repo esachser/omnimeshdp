@@ -453,6 +453,7 @@ func (s *ClientSideService) tunnelWithRetries(
 			DestNodeID:     resolved.NodeID,
 			Identity:       identity,
 			TLSConfig:      clientTLS,
+			ServerID:       resolved.SPIFFEID,
 		})
 		if err == nil {
 			defer release()

@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/esachser/omnimeshdp/internal/domain"
+	"github.com/esachser/omnimeshdp/internal/domain/model"
 )
 
 const (
@@ -26,6 +29,9 @@ const (
 // reuses addresses, which would let a tunnel use another workload's identity.
 type tlsClientKey struct {
 	host string
+	// serverID is the SPIFFE ID the server must present. Connections that verified
+	// one service's identity are never used for another.
+	serverID string
 	// certificate is the SHA-256 of the client certificate, or zero without one. A
 	// renewed certificate therefore gets a new connection.
 	certificate [sha256.Size]byte
@@ -60,14 +66,16 @@ func newTLSClientCache(newClient func(string, *tls.Config) *http.Client) *tlsCli
 	}
 }
 
-// get returns the client for the host and the certificate in config.
-func (c *tlsClientCache) get(host string, config *tls.Config) (*http.Client, error) {
+// get returns the client for the host, the server identity and the certificate in
+// config. The client asks for serverID by SNI and refuses any other server identity.
+func (c *tlsClientCache) get(host, serverID string, config *tls.Config) (*http.Client, error) {
 	certificate, err := clientCertificate(config)
 	if err != nil {
 		return nil, fmt.Errorf("get client certificate: %w", err)
 	}
 	key := tlsClientKey{
 		host:           host,
+		serverID:       serverID,
 		verifiesServer: !config.InsecureSkipVerify || config.VerifyPeerCertificate != nil || config.VerifyConnection != nil,
 	}
 	if certificate != nil {
@@ -88,6 +96,9 @@ func (c *tlsClientCache) get(host string, config *tls.Config) (*http.Client, err
 			own.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 				return certificate, nil
 			}
+		}
+		if serverID != "" {
+			requireServerID(own, serverID)
 		}
 		entry = &tlsClientEntry{client: c.newClient(host, own)}
 		c.entries[key] = entry
@@ -127,4 +138,31 @@ func clientCertificate(config *tls.Config) (*tls.Certificate, error) {
 		return &config.Certificates[0], nil
 	}
 	return nil, nil
+}
+
+// requireServerID makes config ask for serverID by SNI and accept only a server
+// whose leaf certificate carries exactly that SPIFFE ID. It runs after the chain
+// checks config already does.
+func requireServerID(config *tls.Config, serverID string) {
+	config.ServerName = model.ServiceSNI(serverID)
+	verify := config.VerifyConnection
+	config.VerifyConnection = func(cs tls.ConnectionState) error {
+		if verify != nil {
+			if err := verify(cs); err != nil {
+				return err
+			}
+		}
+		if len(cs.PeerCertificates) == 0 {
+			return fmt.Errorf("%w: no server certificate", domain.ErrDestinationIdentityMismatch)
+		}
+		leaf := cs.PeerCertificates[0]
+		if len(leaf.URIs) != 1 || leaf.URIs[0].String() != serverID {
+			got := make([]string, 0, len(leaf.URIs))
+			for _, u := range leaf.URIs {
+				got = append(got, u.String())
+			}
+			return fmt.Errorf("%w: want %s, got %v", domain.ErrDestinationIdentityMismatch, serverID, got)
+		}
+		return nil
+	}
 }

@@ -31,6 +31,12 @@ func NewServerSideService(listenAddr string, serverTLS ...*tls.Config) *ServerSi
 	}
 }
 
+// SetServiceCertificates makes the server answer each connection as the local
+// service the caller asks for by SNI (RFC-0007).
+func (s *ServerSideService) SetServiceCertificates(resolver inbound.ServiceCertificateResolver) {
+	s.server.SetServiceCertificates(resolver)
+}
+
 // SetTLSConfig updates the server's mTLS configuration.
 func (s *ServerSideService) SetTLSConfig(cfg *tls.Config) {
 	s.server.SetTLSConfig(cfg)

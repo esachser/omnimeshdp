@@ -51,11 +51,11 @@ func TestTLSClientCache_Get(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cache := newTestCache()
-			first, err := cache.get("host-1", testConfig("a"))
+			first, err := cache.get("host-1", "", testConfig("a"))
 			if err != nil {
 				t.Fatalf("get() error = %v", err)
 			}
-			second, err := cache.get(tt.host, tt.config)
+			second, err := cache.get(tt.host, "", tt.config)
 			if err != nil {
 				t.Fatalf("get() error = %v", err)
 			}
@@ -71,7 +71,7 @@ func TestTLSClientCache_CertificateError(t *testing.T) {
 	config := &tls.Config{GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 		return nil, want
 	}}
-	if _, err := newTestCache().get("host-1", config); !errors.Is(err, want) {
+	if _, err := newTestCache().get("host-1", "", config); !errors.Is(err, want) {
 		t.Errorf("get() error = %v, want %v", err, want)
 	}
 }
@@ -82,7 +82,7 @@ func TestTLSClientCache_ForgetsUnusedClients(t *testing.T) {
 	cache.now = func() time.Time { return now }
 	get := func(certificate string) *http.Client {
 		t.Helper()
-		client, err := cache.get("host-1", testConfig(certificate))
+		client, err := cache.get("host-1", "", testConfig(certificate))
 		if err != nil {
 			t.Fatalf("get() error = %v", err)
 		}

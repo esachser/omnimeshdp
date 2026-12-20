@@ -67,7 +67,7 @@ func startMTLSMeshHarness(
 
 	var clientTLS, serverTLS *tls.Config
 	if !spireDisabled {
-		clientTLS, serverTLS = setupTestMTLS(t, callerSPIFFEID, "spiffe://omnimesh.local/ns/omnimesh-system/sa/node-b")
+		clientTLS, serverTLS = setupTestMTLS(t, callerSPIFFEID, "spiffe://omnimesh.local/ns/prod/sa/api")
 	}
 
 	bridge, err := httpproxy.NewBridge(httpCfg, spireDisabled, customInterceptors...)
@@ -108,6 +108,7 @@ func startMTLSMeshHarness(
 			{
 				Namespace: "prod",
 				Name:      "api",
+				SpiffeId:  "spiffe://omnimesh.local/ns/prod/sa/api",
 				MeshAddr:  meshIPStr,
 				Port:      8080,
 				Protocol:  svcProto,
