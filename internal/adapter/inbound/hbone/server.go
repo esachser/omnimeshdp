@@ -39,6 +39,13 @@ type Server struct {
 
 	pendingTLS    sync.Map // net.Conn -> time.Time
 	activeTunnels sync.Map // net.Conn -> string (peer_node)
+
+	// serviceCerts, when set, makes the server answer each TLS handshake as the
+	// local service the caller names by SNI, instead of as the node (RFC-0007).
+	serviceCerts inbound.ServiceCertificateResolver
+	// sniServices maps a server name to the "namespace/name" of the local service
+	// that answered it, so a tunnel can only reach the service it verified.
+	sniServices sync.Map
 }
 
 // NewServer creates a new HBONE server listening on the specified address.
@@ -255,6 +262,54 @@ func (s *Server) SetAuthorizer(authorizer inbound.Authorizer) {
 	s.authorizer = authorizer
 }
 
+// SetServiceCertificates makes the server present, for each connection, the
+// certificate of the local service the caller asks for by SNI. Call it before
+// Serve. With it, a tunnel may only reach the service whose identity was
+// presented on its connection.
+func (s *Server) SetServiceCertificates(resolver inbound.ServiceCertificateResolver) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	s.serviceCerts = resolver
+}
+
+func (s *Server) serviceCertificates() inbound.ServiceCertificateResolver {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.serviceCerts
+}
+
+func (s *Server) localServices() []model.NodeServiceInfo {
+	s.svcMu.RLock()
+	defer s.svcMu.RUnlock()
+	out := make([]model.NodeServiceInfo, 0, len(s.services))
+	for _, svc := range s.services {
+		out = append(out, svc)
+	}
+	return out
+}
+
+// serviceTLSConfig returns base with the certificate of the service named by the
+// client hello's server name. base still verifies the caller.
+func (s *Server) serviceTLSConfig(base *tls.Config, resolver inbound.ServiceCertificateResolver) func(*tls.ClientHelloInfo) (*tls.Config, error) {
+	return func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		ctx := context.Background()
+		if hello.Context() != nil {
+			ctx = hello.Context()
+		}
+		cert, svc, err := resolver.CertificateForSNI(ctx, hello.ServerName, s.localServices())
+		if err != nil {
+			log.Printf("Proxy HBONE server refused a handshake: %v\n", err)
+			return nil, err
+		}
+		s.sniServices.Store(hello.ServerName, svc.Namespace+"/"+svc.Name)
+		cfg := base.Clone()
+		cfg.GetConfigForClient = nil
+		cfg.GetCertificate = nil
+		cfg.Certificates = []tls.Certificate{*cert}
+		return cfg, nil
+	}
+}
+
 // SetTLSConfig updates the server's mTLS configuration.
 func (s *Server) SetTLSConfig(tlsConfig *tls.Config) {
 	if tlsConfig != nil {
@@ -284,6 +339,10 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	if s.tlsConfig != nil {
 		if !slices.Contains(s.tlsConfig.NextProtos, "h2") {
 			s.tlsConfig.NextProtos = append([]string{"h2"}, s.tlsConfig.NextProtos...)
+		}
+		if resolver := s.serviceCertificates(); resolver != nil {
+			base := s.tlsConfig.Clone()
+			s.tlsConfig.GetConfigForClient = s.serviceTLSConfig(base, resolver)
 		}
 		instrumentedTLS := s.wrapTLSConfigForMetrics(s.tlsConfig)
 		s.httpServer.TLSConfig = instrumentedTLS
@@ -457,6 +516,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Proxy HBONE server refused a tunnel to unregistered service %q (realDest=%q) from %s\n", nodeServiceID, realDest, r.RemoteAddr)
 		http.Error(w, "Unknown x-omnimesh-node-service-id: no such service is registered on this node", http.StatusNotFound)
 		return
+	}
+
+	// The connection verified one service's identity; it may only reach that service.
+	if s.serviceCertificates() != nil && r.TLS != nil {
+		verified, _ := s.sniServices.Load(r.TLS.ServerName)
+		if verified != resolvedSvc.Namespace+"/"+resolvedSvc.Name {
+			log.Printf("Proxy HBONE server refused a tunnel to %s/%s on a connection verified as %v from %s\n",
+				resolvedSvc.Namespace, resolvedSvc.Name, verified, r.RemoteAddr)
+			http.Error(w, "The connection was verified for another service", http.StatusMisdirectedRequest)
+			return
+		}
 	}
 
 	var callerIdentity string

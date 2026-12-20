@@ -103,6 +103,7 @@ func openTunnel(ctx context.Context, client *hbone.Client, host, serviceID strin
 		NodeServiceID:  serviceID,
 		Identity:       svid.ID.String(),
 		TLSConfig:      tlsconfig.MTLSClientConfig(svid, bundle, tlsconfig.AuthorizeAny()),
+		ServerID:       testServerID,
 	})
 	if err != nil {
 		return nil, err

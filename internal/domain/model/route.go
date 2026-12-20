@@ -34,6 +34,7 @@ type ResolvedRoute struct {
 	Namespace   string      // The destination service namespace
 	ServiceName string      // The destination service name
 	Protocol    string      // Service protocol hint from ServiceInfo.Protocol (e.g. "http", "http2", "grpc", "tcp")
+	SPIFFEID    string      // The identity the destination must present over mTLS (ServiceInfo.spiffe_id)
 	EndpointKey EndpointKey // Canonical key identifying the selected endpoint
 }
 

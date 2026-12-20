@@ -104,7 +104,7 @@ func TestE2E_TelemetryHTTP1_GRPC_Authz_MTLS_And_Sampling(t *testing.T) {
 	}
 	defer func() { _ = tpB.Shutdown(context.Background()) }()
 
-	clientTLS, serverTLS := setupTestMTLS(t, callerSPIFFE, "spiffe://omnimesh.local/ns/omnimesh-system/sa/node-b")
+	clientTLS, serverTLS := setupTestMTLS(t, callerSPIFFE, "spiffe://omnimesh.local/ns/prod/sa/api")
 
 	// Authz engine on node-b allowing /hello and denying /admin.
 	authzCfg := model.DefaultAuthorizationConfig()
@@ -168,7 +168,7 @@ func TestE2E_TelemetryHTTP1_GRPC_Authz_MTLS_And_Sampling(t *testing.T) {
 			{Name: "prod", Cidr: "10.220.0.0/24", Isolation: "strict"},
 		},
 		Services: []*omnimeshv1.ServiceInfo{
-			{Namespace: "prod", Name: "api", MeshAddr: meshIPStr, Port: 8080, Protocol: "http"},
+			{Namespace: "prod", Name: "api", MeshAddr: meshIPStr, Port: 8080, Protocol: "http", SpiffeId: "spiffe://omnimesh.local/ns/prod/sa/api"},
 		},
 		Routes: []*omnimeshv1.RouteInfo{
 			{

@@ -425,6 +425,7 @@ type compiledServicePlan struct {
 	serviceName      string
 	meshAddr         string
 	protocol         string
+	spiffeID         string
 	defaultPort      int32
 	defaultRealDest  string
 	algorithm        omnimeshv1.LoadBalancerAlgorithm
@@ -828,6 +829,7 @@ func (r *Router) compileSnapshotLocked(cfg *routeConfig) *routeSnapshot {
 			serviceName:      svc.Name,
 			meshAddr:         meshIP,
 			protocol:         svc.Protocol,
+			spiffeID:         svc.GetSpiffeId(),
 			defaultPort:      svc.Port,
 			defaultRealDest:  defaultRealDest,
 			algorithm:        algorithm,
@@ -1197,6 +1199,7 @@ func resolveFromPlan(
 				Namespace:   plan.namespace,
 				ServiceName: plan.serviceName,
 				Protocol:    plan.protocol,
+				SPIFFEID:    plan.spiffeID,
 			}, fallbackCfg, nil
 		}
 		return nil, plan.retry, domain.ErrNoRoute
@@ -1252,6 +1255,7 @@ func resolveFromPlan(
 		Namespace:   plan.namespace,
 		ServiceName: plan.serviceName,
 		Protocol:    plan.protocol,
+		SPIFFEID:    plan.spiffeID,
 		EndpointKey: chosen.key,
 	}, plan.retry, nil
 }

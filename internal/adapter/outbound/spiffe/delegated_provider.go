@@ -136,9 +136,47 @@ func (p *DelegatedWorkloadProvider) SetMetrics(metrics outbound.MetricRecorder) 
 
 // GetClientTLSConfigByPID queries the SPIRE Agent Delegated Identity API for the SVID corresponding to the PID,
 // and returns a *tls.Config ready for mTLS client connection along with the SPIFFE ID string.
+// Without a trust bundle the server cannot be verified, so it returns an error.
 func (p *DelegatedWorkloadProvider) GetClientTLSConfigByPID(ctx context.Context, pid uint64) (*tls.Config, string, error) {
+	if p.bundleSource == nil {
+		return nil, "", fmt.Errorf("%w: refusing an unverified mTLS client", domain.ErrNoTrustBundle)
+	}
+	svid, err := p.svidByPID(ctx, pid)
+	if err != nil {
+		return nil, "", err
+	}
+	tlsConfig := tlsconfig.MTLSClientConfig(svid, p.bundleSource, p.peerAuthorizer())
+	tlsConfig.NextProtos = []string{"h2"}
+	return tlsConfig, svid.ID.String(), nil
+}
+
+// GetCertificateByPID returns the SVID of the process pid as a TLS certificate,
+// with its SPIFFE ID. The receiving agent presents it as the destination
+// service's identity (RFC-0007).
+func (p *DelegatedWorkloadProvider) GetCertificateByPID(ctx context.Context, pid uint64) (*tls.Certificate, string, error) {
+	svid, err := p.svidByPID(ctx, pid)
+	if err != nil {
+		return nil, "", err
+	}
+	cert := &tls.Certificate{PrivateKey: svid.PrivateKey, Leaf: svid.Certificates[0]}
+	for _, c := range svid.Certificates {
+		cert.Certificate = append(cert.Certificate, c.Raw)
+	}
+	return cert, svid.ID.String(), nil
+}
+
+func (p *DelegatedWorkloadProvider) peerAuthorizer() tlsconfig.Authorizer {
+	if !p.trustDomain.IsZero() {
+		return tlsconfig.AuthorizeMemberOf(p.trustDomain)
+	}
+	return tlsconfig.AuthorizeAny()
+}
+
+// svidByPID returns the SVID of the process pid, from the cache when it is still
+// valid for the same process.
+func (p *DelegatedWorkloadProvider) svidByPID(ctx context.Context, pid uint64) (*x509svid.SVID, error) {
 	if pid == 0 {
-		return nil, "", fmt.Errorf("%w: invalid pid 0", domain.ErrSVIDNotFound)
+		return nil, fmt.Errorf("%w: invalid pid 0", domain.ErrSVIDNotFound)
 	}
 
 	now := p.now()
@@ -163,7 +201,7 @@ func (p *DelegatedWorkloadProvider) GetClientTLSConfigByPID(ctx context.Context,
 
 	if svid == nil {
 		if p.client == nil {
-			return nil, "", fmt.Errorf("%w: client not initialized", domain.ErrDelegatedIdentityFailed)
+			return nil, fmt.Errorf("%w: client not initialized", domain.ErrDelegatedIdentityFailed)
 		}
 
 		streamCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -175,23 +213,23 @@ func (p *DelegatedWorkloadProvider) GetClientTLSConfigByPID(ctx context.Context,
 
 		stream, err := p.client.SubscribeToX509SVIDs(streamCtx, req)
 		if err != nil {
-			return nil, "", fmt.Errorf("%w: SubscribeToX509SVIDs failed for PID %d: %v", domain.ErrDelegatedIdentityFailed, pid, err)
+			return nil, fmt.Errorf("%w: SubscribeToX509SVIDs failed for PID %d: %v", domain.ErrDelegatedIdentityFailed, pid, err)
 		}
 
 		resp, err := stream.Recv()
 		if err != nil {
-			return nil, "", fmt.Errorf("%w: failed to receive SVID stream for PID %d: %v", domain.ErrDelegatedIdentityFailed, pid, err)
+			return nil, fmt.Errorf("%w: failed to receive SVID stream for PID %d: %v", domain.ErrDelegatedIdentityFailed, pid, err)
 		}
 
 		svids := resp.GetX509Svids()
 		if len(svids) == 0 || svids[0].GetX509Svid() == nil {
-			return nil, "", fmt.Errorf("%w: no SVID returned by SPIRE for PID %d", domain.ErrSVIDNotFound, pid)
+			return nil, fmt.Errorf("%w: no SVID returned by SPIRE for PID %d", domain.ErrSVIDNotFound, pid)
 		}
 
 		svidWithKey := svids[0]
 		rawChain := svidWithKey.GetX509Svid().GetCertChain()
 		if len(rawChain) == 0 {
-			return nil, "", fmt.Errorf("%w: empty certificate chain for PID %d", domain.ErrSVIDNotFound, pid)
+			return nil, fmt.Errorf("%w: empty certificate chain for PID %d", domain.ErrSVIDNotFound, pid)
 		}
 
 		var certBytes []byte
@@ -201,7 +239,7 @@ func (p *DelegatedWorkloadProvider) GetClientTLSConfigByPID(ctx context.Context,
 
 		parsedSVID, err := x509svid.ParseRaw(certBytes, svidWithKey.GetX509SvidKey())
 		if err != nil {
-			return nil, "", fmt.Errorf("failed to parse SVID raw credentials for PID %d: %w", pid, err)
+			return nil, fmt.Errorf("failed to parse SVID raw credentials for PID %d: %w", pid, err)
 		}
 		svid = parsedSVID
 
@@ -210,7 +248,7 @@ func (p *DelegatedWorkloadProvider) GetClientTLSConfigByPID(ctx context.Context,
 		if startErr == nil {
 			after, err := p.startTime(pid)
 			if err != nil || after != startTime {
-				return nil, "", fmt.Errorf("%w: process %d ended during the lookup", domain.ErrSVIDNotFound, pid)
+				return nil, fmt.Errorf("%w: process %d ended during the lookup", domain.ErrSVIDNotFound, pid)
 			}
 		}
 
@@ -248,23 +286,7 @@ func (p *DelegatedWorkloadProvider) GetClientTLSConfigByPID(ctx context.Context,
 		}
 	}
 
-	var authorizer tlsconfig.Authorizer
-	if !p.trustDomain.IsZero() {
-		authorizer = tlsconfig.AuthorizeMemberOf(p.trustDomain)
-	} else {
-		authorizer = tlsconfig.AuthorizeAny()
-	}
-
-	var tlsConfig *tls.Config
-	if p.bundleSource != nil {
-		tlsConfig = tlsconfig.MTLSClientConfig(svid, p.bundleSource, authorizer)
-	} else {
-		tlsConfig = tlsconfig.TLSServerConfig(svid)
-		tlsConfig.InsecureSkipVerify = true
-	}
-
-	tlsConfig.NextProtos = []string{"h2"}
-	return tlsConfig, svid.ID.String(), nil
+	return svid, nil
 }
 
 // sweepCache forgets certificates that expired and those of processes that ended, so

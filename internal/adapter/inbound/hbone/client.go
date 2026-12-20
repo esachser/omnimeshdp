@@ -44,6 +44,9 @@ type TunnelOptions struct {
 	DestNodeID     string
 	Identity       string
 	TLSConfig      *tls.Config
+	// ServerID is the SPIFFE ID the receiving agent must present: the destination
+	// service's own identity (RFC-0007). It is required with TLSConfig.
+	ServerID string
 }
 
 // Tunnel represents an established HTTP/2 HBONE CONNECT tunnel (after HTTP 200 OK).
@@ -257,12 +260,16 @@ func NewClient() *Client {
 	return c
 }
 
-// getClient returns the HTTP client and the URL for a tunnel to targetHost.
-func (c *Client) getClient(targetHost string, tlsConfig *tls.Config) (*http.Client, string, error) {
+// getClient returns the HTTP client and the URL for a tunnel to targetHost. With
+// mTLS, the server must present serverID, so it may not be empty.
+func (c *Client) getClient(targetHost, serverID string, tlsConfig *tls.Config) (*http.Client, string, error) {
 	if tlsConfig == nil {
 		return c.httpClient, "http://" + targetHost, nil
 	}
-	client, err := c.tlsClients.get(targetHost, tlsConfig)
+	if serverID == "" {
+		return nil, "", domain.ErrDestinationIdentityUnknown
+	}
+	client, err := c.tlsClients.get(targetHost, serverID, tlsConfig)
 	if err != nil {
 		return nil, "", err
 	}
@@ -372,7 +379,7 @@ func (c *Client) OpenTunnelWithTimeout(
 
 // OpenTunnelWithOptions performs the HTTP/2 HBONE CONNECT handshake configured by opts.
 func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) (*Tunnel, error) {
-	httpClient, reqURL, err := c.getClient(opts.TargetHost, opts.TLSConfig)
+	httpClient, reqURL, err := c.getClient(opts.TargetHost, opts.ServerID, opts.TLSConfig)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", domain.ErrTunnelFailed, err)
 	}

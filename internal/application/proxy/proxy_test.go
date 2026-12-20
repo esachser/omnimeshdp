@@ -158,7 +158,8 @@ func setupTestMTLS(t *testing.T, clientSPIFFEID, serverSPIFFEID string) (*tls.Co
 func TestClientSideService_ImpersonatesCallingProcessByPID(t *testing.T) {
 	const callerPID = uint64(54321)
 	const callerSVID = "spiffe://omnimesh.local/ns/production/sa/payment-service"
-	const serverSVID = "spiffe://omnimesh.local/ns/omnimesh-system/sa/target-node"
+	// The receiving agent answers as the destination service (RFC-0007).
+	const serverSVID = "spiffe://omnimesh.local/ns/production/sa/payment-service"
 
 	clientTLS, serverTLS := setupTestMTLS(t, callerSVID, serverSVID)
 
@@ -232,6 +233,7 @@ func TestClientSideService_ImpersonatesCallingProcessByPID(t *testing.T) {
 			{
 				Namespace: "production",
 				Name:      "payment-service",
+				SpiffeId:  serverSVID,
 				MeshAddr:  "127.0.0.1",
 				Port:      int32(echoPort),
 			},

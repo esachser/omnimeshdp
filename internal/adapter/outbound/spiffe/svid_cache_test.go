@@ -108,12 +108,12 @@ func newTestProvider(t *testing.T, processes fakeProcesses) (*DelegatedWorkloadP
 
 func wantIdentity(t *testing.T, provider *DelegatedWorkloadProvider, pid uint64, want string) {
 	t.Helper()
-	_, got, err := provider.GetClientTLSConfigByPID(context.Background(), pid)
+	_, got, err := provider.GetCertificateByPID(context.Background(), pid)
 	if err != nil {
-		t.Fatalf("GetClientTLSConfigByPID(%d) error = %v", pid, err)
+		t.Fatalf("GetCertificateByPID(%d) error = %v", pid, err)
 	}
 	if got != want {
-		t.Errorf("GetClientTLSConfigByPID(%d) identity = %q, want %q", pid, got, want)
+		t.Errorf("GetCertificateByPID(%d) identity = %q, want %q", pid, got, want)
 	}
 }
 
@@ -145,7 +145,7 @@ func TestDelegatedWorkloadProvider_ProcessReplacedDuringLookup(t *testing.T) {
 		}{start: 200, id: billingID}
 	}
 
-	if _, id, err := provider.GetClientTLSConfigByPID(context.Background(), 7); !errors.Is(err, domain.ErrSVIDNotFound) {
+	if _, id, err := provider.GetCertificateByPID(context.Background(), 7); !errors.Is(err, domain.ErrSVIDNotFound) {
 		t.Errorf("identity = %q, error = %v; want ErrSVIDNotFound", id, err)
 	}
 	spire.onCall = nil
@@ -190,5 +190,14 @@ func TestDelegatedWorkloadProvider_ForgetsOldEntries(t *testing.T) {
 	wantIdentity(t, provider, 1, ordersID)
 	if len(provider.cache) != 1 || provider.cache[1] == nil {
 		t.Errorf("the cache has %d entries, want only process 1", len(provider.cache))
+	}
+}
+
+// Without a trust bundle the receiving agent could not be verified, so no client
+// configuration is built (E04-3, finding 4).
+func TestDelegatedWorkloadProvider_ClientNeedsTrustBundle(t *testing.T) {
+	provider, _ := newTestProvider(t, fakeProcesses{})
+	if _, _, err := provider.GetClientTLSConfigByPID(context.Background(), 7); !errors.Is(err, domain.ErrNoTrustBundle) {
+		t.Fatalf("GetClientTLSConfigByPID without a bundle: error = %v, want ErrNoTrustBundle", err)
 	}
 }

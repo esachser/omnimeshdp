@@ -166,6 +166,7 @@ func openPayments(addr, identity string, clientTLS *tls.Config) error {
 		NodeServiceID:  "payments-1",
 		Identity:       identity,
 		TLSConfig:      clientTLS,
+		ServerID:       nodeID,
 	})
 	if err == nil {
 		_ = tun.Close()

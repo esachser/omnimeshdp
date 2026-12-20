@@ -275,15 +275,17 @@ func TestHBONETunnelEcho_MTLS(t *testing.T) {
 
 	tunnelErrCh := make(chan error, 1)
 	go func() {
-		err := client.TunnelToService(
-			ctx,
-			proxySide,
-			hbAddr,
-			echoAddr,
-			"echo-1",
-			clientSVID.ID.String(),
-			clientTLS,
-		)
+		tun, err := client.OpenTunnelWithOptions(ctx, hbone.TunnelOptions{
+			TargetHost:    hbAddr,
+			RealDest:      echoAddr,
+			NodeServiceID: "echo-1",
+			Identity:      clientSVID.ID.String(),
+			TLSConfig:     clientTLS,
+			ServerID:      serverSVID.ID.String(),
+		})
+		if err == nil {
+			err = tun.Bridge(proxySide)
+		}
 		tunnelErrCh <- err
 	}()
 
@@ -636,7 +638,15 @@ func TestHBONEServer_EnforcesHTTP2ProtocolAndSetTLSConfig(t *testing.T) {
 		}
 
 		client := hbone.NewClient()
-		tunnel, err := client.OpenTunnelWithTimeout(ctx, 2*time.Second, hbAddr, echoLn.Addr().String(), "echo-1", clientSVID.ID.String(), clientTLS)
+		tunnel, err := client.OpenTunnelWithOptions(ctx, hbone.TunnelOptions{
+			ConnectTimeout: 2 * time.Second,
+			TargetHost:     hbAddr,
+			RealDest:       echoLn.Addr().String(),
+			NodeServiceID:  "echo-1",
+			Identity:       clientSVID.ID.String(),
+			TLSConfig:      clientTLS,
+			ServerID:       serverSVID.ID.String(),
+		})
 		if err != nil {
 			t.Fatalf("expected mTLS HBONE tunnel after SetTLSConfig, got: %v", err)
 		}
@@ -751,6 +761,7 @@ func TestHBONEServer_AuthorizerDeniesBeforeDialAndPreventsHeaderSpoofing(t *test
 		NodeServiceID:  "payments-1",
 		Identity:       authorizedSVID.ID.String(), // Spoofed header value!
 		TLSConfig:      attackerTLS,                // Real mTLS cert is attackerSVID!
+		ServerID:       serverSVID.ID.String(),
 	})
 	if !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for spoofed attacker, got %v", err)
@@ -772,6 +783,7 @@ func TestHBONEServer_AuthorizerDeniesBeforeDialAndPreventsHeaderSpoofing(t *test
 		NodeServiceID:  "payments-1",
 		Identity:       authorizedSVID.ID.String(),
 		TLSConfig:      authorizedTLS,
+		ServerID:       serverSVID.ID.String(),
 	})
 	if err != nil {
 		t.Fatalf("expected authorized tunnel to succeed, got %v", err)
