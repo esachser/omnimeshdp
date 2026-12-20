@@ -48,6 +48,10 @@ type ControlPlaneConfig struct {
 	Target        string            `json:"target"`
 	Labels        map[string]string `json:"labels"`
 	RetryInterval string            `json:"retry_interval"` // Reconnection backoff interval, e.g. "5s"
+	// NodeIdentityTemplate is the SPIFFE ID this node's agent must hold, with
+	// {trust_domain} and {node_id}. Empty means DefaultNodeIdentityTemplate. It must
+	// match the control plane's OMNIMESH_NODE_SPIFFE_ID_TEMPLATE (RFC-0007).
+	NodeIdentityTemplate string `json:"node_spiffe_id_template,omitempty"`
 }
 
 // InterceptionConfig holds packet interception configuration.
@@ -133,6 +137,9 @@ func LoadConfig(configPath string) (*AppConfig, error) {
 	if nodeID := os.Getenv("NODE_ID"); nodeID != "" {
 		cfg.ControlPlane.NodeID = nodeID
 	}
+	if tmpl := os.Getenv("NODE_SPIFFE_ID_TEMPLATE"); tmpl != "" {
+		cfg.ControlPlane.NodeIdentityTemplate = tmpl
+	}
 	if target := os.Getenv("NETWORK_TARGET"); target != "" {
 		cfg.ControlPlane.Target = target
 	}
@@ -203,6 +210,9 @@ func LoadConfig(configPath string) (*AppConfig, error) {
 
 // Validate checks the configuration for correctness.
 func (c *AppConfig) Validate() error {
+	if err := ValidateNodeID(c.ControlPlane.NodeID); err != nil {
+		return fmt.Errorf("invalid control_plane.node_id: %w", err)
+	}
 	if _, _, err := net.SplitHostPort(c.Listeners.InternalAddr); err != nil {
 		return fmt.Errorf("invalid internal listen address %q: %w", c.Listeners.InternalAddr, err)
 	}

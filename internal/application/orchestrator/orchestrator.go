@@ -264,6 +264,37 @@ func NewOrchestrator(opts ...Option) *Orchestrator {
 	return o
 }
 
+// checkNodeIdentity stops the agent when its own SVID is not the identity of its
+// configured node id. The control plane would refuse it on every connection
+// attempt, so this says why at once (RFC-0007 in omnimeshcontrol). Providers that
+// cannot report their identity are not checked.
+func (o *Orchestrator) checkNodeIdentity(provider outbound.TLSConfigProvider) error {
+	local, ok := provider.(outbound.LocalIdentityProvider)
+	if !ok {
+		return nil
+	}
+	trustDomain := o.config.Spire.TrustDomain
+	if trustDomain == "" {
+		if id, ok := model.ParseSPIFFEIdentity(o.config.Spire.ServerSVID); ok {
+			trustDomain = id.TrustDomain
+		}
+	}
+	want, err := model.ExpectedNodeSPIFFEID(o.config.ControlPlane.NodeIdentityTemplate, trustDomain, o.config.ControlPlane.NodeID)
+	if err != nil {
+		return fmt.Errorf("%w: %w", domain.ErrNodeIdentityMismatch, err)
+	}
+	got, err := local.LocalSPIFFEID()
+	if err != nil {
+		return fmt.Errorf("%w: %v", domain.ErrSpireConnectionFailed, err)
+	}
+	if got != want {
+		return fmt.Errorf("%w: node %q must hold %q but SPIRE gave %q; register the agent of this node with that SPIFFE ID",
+			domain.ErrNodeIdentityMismatch, o.config.ControlPlane.NodeID, want, got)
+	}
+	log.Printf("[Step 2/10] Node identity verified: %s\n", got)
+	return nil
+}
+
 // Run executes the 10-step sequence specified in spec/run-start.md.
 // It fails fast and returns an error if any step fails.
 func (o *Orchestrator) Run(ctx context.Context) error {
@@ -323,6 +354,10 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		}
 		o.tlsProvider = provider
 		o.tlsCloser = closer
+
+		if err := o.checkNodeIdentity(provider); err != nil {
+			return err
+		}
 
 		// Initialize Delegated Workload SVID Provider for impersonating calling services
 		if o.svidProvider == nil && o.svidFactory != nil {
