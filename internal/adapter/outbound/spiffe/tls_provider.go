@@ -5,6 +5,7 @@ package spiffe
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"time"
 
 	"github.com/esachser/omnimeshdp/internal/port/outbound"
@@ -15,6 +16,7 @@ import (
 
 var (
 	_ outbound.TLSConfigProvider       = (*SpiffeTLSProvider)(nil)
+	_ outbound.LocalIdentityProvider   = (*SpiffeTLSProvider)(nil)
 	_ outbound.ServerTLSConfigProvider = (*SpiffeTLSProvider)(nil)
 )
 
@@ -50,6 +52,15 @@ func (s *SpiffeTLSProvider) GetServerTLSConfig() (*tls.Config, error) {
 	tlsConfig := tlsconfig.MTLSServerConfig(s.source, s.source, authorizer)
 	tlsConfig.NextProtos = []string{"h2"}
 	return tlsConfig, nil
+}
+
+// LocalSPIFFEID returns the SPIFFE ID of the agent's own SVID.
+func (s *SpiffeTLSProvider) LocalSPIFFEID() (string, error) {
+	svid, err := s.source.GetX509SVID()
+	if err != nil {
+		return "", fmt.Errorf("get own SVID: %w", err)
+	}
+	return svid.ID.String(), nil
 }
 
 // Source returns the underlying SPIFFE X509Source (which also implements x509bundle.Source).
