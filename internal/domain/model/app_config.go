@@ -9,7 +9,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// DefaultSavedConfigMaxAge is how old a saved configuration may be by default. An older
+// one could allow traffic that was forbidden since.
+const DefaultSavedConfigMaxAge = 24 * time.Hour
 
 // AppConfig represents the complete configuration for OmnimeshDP.
 type AppConfig struct {
@@ -47,11 +52,33 @@ type ControlPlaneConfig struct {
 	NodeID        string            `json:"node_id"`
 	Target        string            `json:"target"`
 	Labels        map[string]string `json:"labels"`
-	RetryInterval string            `json:"retry_interval"` // Reconnection backoff interval, e.g. "5s"
+	RetryInterval string            `json:"retry_interval"` // First wait before reconnecting, e.g. "5s"; it doubles up to a minute
+	// SavedConfigFile is where the agent keeps its last configuration, to start with it
+	// while the control plane is down. Empty means the default of the platform.
+	SavedConfigFile string `json:"saved_config_file,omitempty"`
+	// SavedConfigMaxAge is how old a saved configuration may be, e.g. "24h". "0" turns
+	// saving off.
+	SavedConfigMaxAge string `json:"saved_config_max_age,omitempty"`
 	// NodeIdentityTemplate is the SPIFFE ID this node's agent must hold, with
 	// {trust_domain} and {node_id}. Empty means DefaultNodeIdentityTemplate. It must
 	// match the control plane's OMNIMESH_NODE_SPIFFE_ID_TEMPLATE (RFC-0007).
 	NodeIdentityTemplate string `json:"node_spiffe_id_template,omitempty"`
+}
+
+// SavedConfigLimit returns how old a saved configuration may be. 0 means that none is
+// saved or used.
+func (c ControlPlaneConfig) SavedConfigLimit() (time.Duration, error) {
+	if c.SavedConfigMaxAge == "" {
+		return DefaultSavedConfigMaxAge, nil
+	}
+	limit, err := time.ParseDuration(c.SavedConfigMaxAge)
+	if err != nil {
+		return 0, err
+	}
+	if limit < 0 {
+		return 0, fmt.Errorf("%q is negative", c.SavedConfigMaxAge)
+	}
+	return limit, nil
 }
 
 // InterceptionConfig holds packet interception configuration.
@@ -146,6 +173,8 @@ func LoadConfig(configPath string) (*AppConfig, error) {
 	if cpRetry := os.Getenv("CONTROL_PLANE_RETRY_INTERVAL"); cpRetry != "" {
 		cfg.ControlPlane.RetryInterval = cpRetry
 	}
+	applyEnvString("CONTROL_PLANE_SAVED_CONFIG_FILE", &cfg.ControlPlane.SavedConfigFile)
+	applyEnvString("CONTROL_PLANE_SAVED_CONFIG_MAX_AGE", &cfg.ControlPlane.SavedConfigMaxAge)
 	if interceptType := os.Getenv("INTERCEPTION_TYPE"); interceptType != "" {
 		cfg.Interception.Type = interceptType
 	}
@@ -212,6 +241,9 @@ func LoadConfig(configPath string) (*AppConfig, error) {
 func (c *AppConfig) Validate() error {
 	if err := ValidateNodeID(c.ControlPlane.NodeID); err != nil {
 		return fmt.Errorf("invalid control_plane.node_id: %w", err)
+	}
+	if _, err := c.ControlPlane.SavedConfigLimit(); err != nil {
+		return fmt.Errorf("invalid control_plane.saved_config_max_age: %w", err)
 	}
 	if _, _, err := net.SplitHostPort(c.Listeners.InternalAddr); err != nil {
 		return fmt.Errorf("invalid internal listen address %q: %w", c.Listeners.InternalAddr, err)

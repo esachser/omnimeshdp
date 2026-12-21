@@ -89,6 +89,7 @@ type mockControlPlaneClient struct {
 	serviceUpdatesCh    chan []model.NodeServiceInfo
 	healthReportCh      chan *omnimeshv1.HealthReport
 	confirmCh           chan error // what every confirmation reports, if set
+	lastRegistration    *model.NodeRegistration
 }
 
 func (m *mockControlPlaneClient) Connect(ctx context.Context) error {
@@ -98,10 +99,18 @@ func (m *mockControlPlaneClient) Connect(ctx context.Context) error {
 	return m.connectErr
 }
 
+// setErrors changes how the control plane answers from now on.
+func (m *mockControlPlaneClient) setErrors(connectErr, snapshotErr error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.connectErr, m.snapshotErr = connectErr, snapshotErr
+}
+
 func (m *mockControlPlaneClient) RegisterAndGetSnapshot(ctx context.Context, reg *model.NodeRegistration) (*omnimeshv1.ScopeSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.registerCalled = true
+	m.lastRegistration = reg
 	if m.snapshotErr != nil {
 		return nil, m.snapshotErr
 	}
@@ -421,63 +430,6 @@ func TestOrchestrator_Step3_PortBindFailed_MustNotProceed(t *testing.T) {
 	// "The next step must only run after this one succeeds."
 	if mockCP.connectCalled {
 		t.Errorf("Step 4 must NOT run if Step 3 port bind fails!")
-	}
-}
-
-func TestOrchestrator_Step4_ControlPlaneConnectFailed(t *testing.T) {
-	cfg := validTestConfig()
-	cfg.Spire.Disabled = true
-
-	mockCP := &mockControlPlaneClient{
-		connectErr: errors.New("connection refused"),
-	}
-
-	orch := orchestrator.NewOrchestrator(
-		orchestrator.WithConfig(cfg),
-		orchestrator.WithListenerOpener(func(network, address string) (net.Listener, error) {
-			return newMockListener(address), nil
-		}),
-		orchestrator.WithControlPlaneClientFactory(func(addr string, tlsProvider outbound.TLSConfigProvider) outbound.ControlPlaneClient {
-			return mockCP
-		}),
-	)
-
-	err := orch.Run(context.Background())
-	if err == nil {
-		t.Fatalf("expected error when control plane connect fails")
-	}
-	if !errors.Is(err, domain.ErrControlPlaneConnectionFailed) {
-		t.Errorf("expected ErrControlPlaneConnectionFailed, got: %v", err)
-	}
-	if mockCP.registerCalled {
-		t.Errorf("Step 5 must NOT run if Step 4 connect fails!")
-	}
-}
-
-func TestOrchestrator_Step5_InitialSnapshotFailed(t *testing.T) {
-	cfg := validTestConfig()
-	cfg.Spire.Disabled = true
-
-	mockCP := &mockControlPlaneClient{
-		snapshotErr: errors.New("stream EOF without snapshot"),
-	}
-
-	orch := orchestrator.NewOrchestrator(
-		orchestrator.WithConfig(cfg),
-		orchestrator.WithListenerOpener(func(network, address string) (net.Listener, error) {
-			return newMockListener(address), nil
-		}),
-		orchestrator.WithControlPlaneClientFactory(func(addr string, tlsProvider outbound.TLSConfigProvider) outbound.ControlPlaneClient {
-			return mockCP
-		}),
-	)
-
-	err := orch.Run(context.Background())
-	if err == nil {
-		t.Fatalf("expected error when snapshot fails")
-	}
-	if !errors.Is(err, domain.ErrInitialScopeSnapshotFailed) {
-		t.Errorf("expected ErrInitialScopeSnapshotFailed, got: %v", err)
 	}
 }
 

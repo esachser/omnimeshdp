@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/esachser/omnimeshdp/internal/domain/model"
 )
@@ -422,5 +423,38 @@ func TestAuthorizationConfigFileAndEnvOverrides(t *testing.T) {
 	t.Setenv("AUTHZ_MODE", "invalid-mode")
 	if _, err := model.LoadConfig(configFile); err == nil {
 		t.Fatalf("expected validation error for invalid AUTHZ_MODE")
+	}
+}
+
+func TestSavedConfigLimit(t *testing.T) {
+	tests := []struct {
+		value   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"", 24 * time.Hour, false},
+		{"90m", 90 * time.Minute, false},
+		{"0", 0, false},
+		{"-1h", 0, true},
+		{"1 day", 0, true},
+	}
+	for _, tt := range tests {
+		t.Setenv("CONTROL_PLANE_SAVED_CONFIG_MAX_AGE", tt.value)
+		t.Setenv("CONTROL_PLANE_SAVED_CONFIG_FILE", "/tmp/saved.json")
+		t.Setenv("SERVICES_DIR", t.TempDir())
+		cfg, err := model.LoadConfig("")
+		if (err != nil) != tt.wantErr {
+			t.Errorf("%q: LoadConfig() error = %v, want an error: %v", tt.value, err, tt.wantErr)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		if got, err := cfg.ControlPlane.SavedConfigLimit(); err != nil || got != tt.want {
+			t.Errorf("%q: SavedConfigLimit() = %v, %v, want %v", tt.value, got, err, tt.want)
+		}
+		if cfg.ControlPlane.SavedConfigFile != "/tmp/saved.json" {
+			t.Errorf("SavedConfigFile = %q", cfg.ControlPlane.SavedConfigFile)
+		}
 	}
 }

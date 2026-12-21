@@ -3,6 +3,7 @@
 package authz
 
 import (
+	"cmp"
 	"context"
 	"log"
 	"maps"
@@ -478,6 +479,19 @@ func (e *Engine) ApplySnapshot(snapshot *omnimeshv1.ScopeSnapshot) {
 
 	e.state = next
 	e.publishLocked()
+}
+
+// Policies returns the policies from the control plane, in a fixed order. They are
+// shared and must not be changed.
+func (e *Engine) Policies() []*omnimeshv1.AuthzPolicyInfo {
+	e.updateMu.Lock()
+	defer e.updateMu.Unlock()
+	if e.state == nil {
+		return nil
+	}
+	return slices.SortedFunc(maps.Values(e.state.cpPolicies), func(a, b *omnimeshv1.AuthzPolicyInfo) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+	})
 }
 
 // ApplyUpdate incrementally applies a Control Plane ScopeUpdate and republishes the snapshot atomically.

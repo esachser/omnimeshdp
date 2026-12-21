@@ -4,14 +4,18 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	omnimeshv1 "github.com/esachser/omnimeshcontrol/api/gen/omnimesh/v1"
+	"github.com/esachser/omnimeshdp/internal/domain"
 	"github.com/esachser/omnimeshdp/internal/domain/model"
 	"github.com/esachser/omnimeshdp/internal/port/inbound"
 	"github.com/esachser/omnimeshdp/internal/port/outbound"
@@ -21,8 +25,10 @@ import (
 Control plane connection lifecycle:
 When the connection to the control plane is lost, the data plane continues
 operating uninterrupted with its current routing status and packet interception rules.
-In the background, the control plane agent continuously attempts to reconnect,
-re-registers the node, retrieves an updated ScopeSnapshot, and resumes streaming updates.
+In the background, the control plane agent continuously attempts to reconnect, waiting
+longer after each failure, re-registers the node, retrieves an updated ScopeSnapshot, and
+resumes streaming updates. The first connection is made in the same way, and an agent with
+a saved configuration does not wait for it (StartOffline).
 */
 
 // ControlPlaneAgent orchestrates node registration and telemetry/update streaming with omnimeshcontrol.
@@ -30,7 +36,9 @@ type ControlPlaneAgent struct {
 	client        outbound.ControlPlaneClient
 	nodeID        string
 	target        string
-	retryInterval time.Duration
+	retryInterval time.Duration // first wait, see retryWait
+
+	registerTimeout time.Duration
 
 	mu               sync.Mutex
 	lastExternalAddr string
@@ -38,8 +46,13 @@ type ControlPlaneAgent struct {
 	lastHealth       map[string]*omnimeshv1.HealthReport
 	labels           map[string]string
 	onSnapshot       func(*omnimeshv1.ScopeSnapshot)
+	onRefused        func()
 	closeCh          chan struct{}
 	closed           bool
+
+	attempts    int       // connection attempts since the last stable connection
+	connectedAt time.Time // when the control plane last accepted this node, or zero
+	offline     bool      // there is no stream now
 
 	// Announcing services with a proof, see announce.go. Lock order: announceMu,
 	// updateMu, mu.
@@ -75,9 +88,12 @@ func NewControlPlaneAgent(client outbound.ControlPlaneClient) *ControlPlaneAgent
 		nodeID:        nodeID,
 		target:        target,
 		retryInterval: retryInterval,
-		labels:        make(map[string]string),
-		lastHealth:    make(map[string]*omnimeshv1.HealthReport),
-		closeCh:       make(chan struct{}),
+
+		registerTimeout: registerTimeout,
+
+		labels:     make(map[string]string),
+		lastHealth: make(map[string]*omnimeshv1.HealthReport),
+		closeCh:    make(chan struct{}),
 
 		pending:            make(map[string]string),
 		proofRetryInterval: defaultProofRetryInterval,
@@ -97,10 +113,13 @@ func NewControlPlaneAgentWithConfig(client outbound.ControlPlaneClient, nodeID, 
 		client:        client,
 		nodeID:        nodeID,
 		target:        target,
-		retryInterval: 5 * time.Second,
-		labels:        make(map[string]string),
-		lastHealth:    make(map[string]*omnimeshv1.HealthReport),
-		closeCh:       make(chan struct{}),
+		retryInterval: defaultRetryInterval,
+
+		registerTimeout: registerTimeout,
+
+		labels:     make(map[string]string),
+		lastHealth: make(map[string]*omnimeshv1.HealthReport),
+		closeCh:    make(chan struct{}),
 
 		pending:            make(map[string]string),
 		proofRetryInterval: defaultProofRetryInterval,
@@ -130,25 +149,47 @@ func (a *ControlPlaneAgent) SetSnapshotHandler(handler func(*omnimeshv1.ScopeSna
 	}
 }
 
-// SetRetryInterval sets the backoff duration between reconnection attempts.
+// SetRefusedHandler registers a callback invoked when the control plane refuses this
+// node during a reconnection.
+func (a *ControlPlaneAgent) SetRefusedHandler(handler func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.onRefused = handler
+}
+
+// StartOffline makes StreamUpdates connect first, because there is no stream yet. The
+// agent then works with a saved configuration until the control plane answers.
+func (a *ControlPlaneAgent) StartOffline() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.offline = true
+}
+
+// Connected reports whether the control plane keeps the configuration up to date.
+func (a *ControlPlaneAgent) Connected() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.offline && !a.connectedAt.IsZero()
+}
+
+// SetRetryInterval sets the wait before the first reconnection attempt. Later attempts
+// wait longer.
 func (a *ControlPlaneAgent) SetRetryInterval(interval time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.retryInterval = interval
 }
 
-func (a *ControlPlaneAgent) getRetryInterval() time.Duration {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.retryInterval <= 0 {
-		return 5 * time.Second
-	}
-	return a.retryInterval
-}
-
 // Connect establishes the connection to the control plane (Step 4).
 func (a *ControlPlaneAgent) Connect(ctx context.Context) error {
 	return a.client.Connect(ctx)
+}
+
+// SetExternalAddr sets the address that every registration announces.
+func (a *ControlPlaneAgent) SetExternalAddr(addr string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.lastExternalAddr = addr
 }
 
 // RegisterAndGetSnapshot registers this node and receives the initial ScopeSnapshot (Step 5).
@@ -157,6 +198,7 @@ func (a *ControlPlaneAgent) RegisterAndGetSnapshot(
 	externalAddr string,
 	services []model.NodeServiceInfo,
 ) (*omnimeshv1.ScopeSnapshot, error) {
+	a.SetExternalAddr(externalAddr)
 	a.mu.Lock()
 	if len(services) > 0 {
 		a.lastServices = services
@@ -191,7 +233,6 @@ func (a *ControlPlaneAgent) register(ctx context.Context, externalAddr string, s
 	}
 
 	a.mu.Lock()
-	a.lastExternalAddr = externalAddr
 	labelsCopy := make(map[string]string, len(a.labels))
 	for k, v := range a.labels {
 		labelsCopy[k] = v
@@ -207,7 +248,26 @@ func (a *ControlPlaneAgent) register(ctx context.Context, externalAddr string, s
 		Target:   a.target,
 	}
 
-	return a.client.RegisterAndGetSnapshot(ctx, reg)
+	// A control plane that accepts the connection but never answers must not stop the
+	// attempts.
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(a.registerTimeout, func() {
+		timedOut.Store(true)
+		_ = a.client.Close()
+	})
+	snapshot, err := a.client.RegisterAndGetSnapshot(ctx, reg)
+	timer.Stop()
+	if timedOut.Load() {
+		return nil, fmt.Errorf("the control plane did not answer the registration within %v", a.registerTimeout)
+	}
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	a.connectedAt = time.Now()
+	a.offline = false
+	a.mu.Unlock()
+	return snapshot, nil
 }
 
 // ResolveRegistrationAddr ensures that an unspecified listen address (such as 0.0.0.0:15008,
@@ -368,7 +428,9 @@ func (a *ControlPlaneAgent) ConfirmConfig(ctx context.Context, applyErr error) {
 // StreamUpdates streams updates from the Control Plane (Step 9).
 // If the connection to the Control Plane is lost, the data plane continues
 // operating uninterrupted with its current routing status, and this agent
-// continuously attempts to reconnect in the background.
+// continuously attempts to reconnect in the background. It returns
+// domain.ErrControlPlaneRefused when the control plane has never accepted the node since
+// the agent started, and refuses it now: a saved configuration is not used any longer.
 func (a *ControlPlaneAgent) StreamUpdates(ctx context.Context, onUpdate func(*omnimeshv1.ScopeUpdate)) error {
 	a.mu.Lock()
 	needProof := a.prover != nil
@@ -393,21 +455,29 @@ func (a *ControlPlaneAgent) StreamUpdates(ctx context.Context, onUpdate func(*om
 			return nil
 		}
 
-		err := a.client.StreamUpdates(ctx, onUpdate)
-		if ctx.Err() != nil {
-			log.Println("[ControlPlaneAgent] Context cancelled, stopping stream updates.")
-			return nil
-		}
-
 		a.mu.Lock()
-		closed = a.closed
+		offline := a.offline
 		a.mu.Unlock()
-		if closed {
-			return nil
-		}
+		if !offline {
+			err := a.client.StreamUpdates(ctx, onUpdate)
+			a.mu.Lock()
+			closed = a.closed
+			a.offline = true
+			if time.Since(a.connectedAt) >= stableAfter {
+				a.attempts = 0
+			}
+			a.mu.Unlock()
+			if ctx.Err() != nil {
+				log.Println("[ControlPlaneAgent] Context cancelled, stopping stream updates.")
+				return nil
+			}
+			if closed {
+				return nil
+			}
 
-		// Stream ended unexpectedly (connection lost)
-		log.Printf("[ControlPlaneAgent] Connection to Control Plane lost: %v. Data plane continues operating with current routing status.\n", err)
+			// Stream ended unexpectedly (connection lost)
+			log.Printf("[ControlPlaneAgent] Connection to Control Plane lost: %v. Data plane continues operating with current routing status.\n", err)
+		}
 
 		// Reconnect loop: keeps attempting until successful or context cancellation
 		if err := a.reconnect(ctx); err != nil {
@@ -421,64 +491,40 @@ func (a *ControlPlaneAgent) StreamUpdates(ctx context.Context, onUpdate func(*om
 
 // reconnect executes the retry loop to re-establish connection and registration with the Control Plane.
 func (a *ControlPlaneAgent) reconnect(ctx context.Context) error {
-	attempt := 0
-
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for a.WaitRetry(ctx) {
+		err := a.reconnectOnce(ctx)
+		if err == nil {
+			return nil
 		}
-
+		log.Printf("[ControlPlaneAgent] Failed to connect: %v. Data plane remains active with its current configuration.\n", err)
+		if !errors.Is(err, domain.ErrControlPlaneRefused) {
+			continue
+		}
 		a.mu.Lock()
-		closed := a.closed
+		accepted, onRefused := !a.connectedAt.IsZero(), a.onRefused
 		a.mu.Unlock()
-		if closed {
-			return nil
+		if onRefused != nil {
+			onRefused()
 		}
-
-		retryInterval := a.getRetryInterval()
-		attempt++
-		log.Printf("[ControlPlaneAgent] Waiting %v before reconnect attempt %d...\n", retryInterval, attempt)
-
-		select {
-		case <-ctx.Done():
-			log.Println("[ControlPlaneAgent] Context cancelled during reconnection wait.")
-			return ctx.Err()
-		case <-a.closeCh:
-			log.Println("[ControlPlaneAgent] Agent closed during reconnection wait.")
-			return nil
-		case <-time.After(retryInterval):
-		}
-
-		a.mu.Lock()
-		closed = a.closed
-		a.mu.Unlock()
-		if closed {
-			return nil
-		}
-
-		if a.reconnectOnce(ctx, attempt, retryInterval) {
-			return nil
+		if !accepted {
+			return err
 		}
 	}
+	return ctx.Err()
 }
 
-// reconnectOnce makes one attempt to connect, register and send the current state. It
-// reports whether the stream is ready again.
-func (a *ControlPlaneAgent) reconnectOnce(ctx context.Context, attempt int, retryInterval time.Duration) bool {
+// reconnectOnce makes one attempt to connect, register and send the current state.
+func (a *ControlPlaneAgent) reconnectOnce(ctx context.Context) error {
 	// runAnnouncer must not send on the new stream before the registration.
 	a.announceMu.Lock()
 	defer a.announceMu.Unlock()
-
-	log.Printf("[ControlPlaneAgent] Attempting to reconnect to Control Plane (attempt %d)...\n", attempt)
 
 	// Close any stale connection resources
 	_ = a.client.Close()
 
 	// Attempt to re-establish connection
 	if err := a.client.Connect(ctx); err != nil {
-		log.Printf("[ControlPlaneAgent] Reconnect attempt %d failed to connect: %v. Data plane remains active with current routes. Retrying in %v...\n",
-			attempt, err, retryInterval)
-		return false
+		return fmt.Errorf("connect: %w", err)
 	}
 	log.Println("[ControlPlaneAgent] Successfully re-established connection to Control Plane.")
 
@@ -510,9 +556,7 @@ func (a *ControlPlaneAgent) reconnectOnce(ctx context.Context, attempt int, retr
 	log.Println("[ControlPlaneAgent] Re-registering node with Control Plane...")
 	snapshot, err := a.register(ctx, extAddr, services)
 	if err != nil {
-		log.Printf("[ControlPlaneAgent] Reconnect attempt %d failed during node re-registration: %v. Data plane remains active with current routes. Retrying in %v...\n",
-			attempt, err, retryInterval)
-		return false
+		return fmt.Errorf("register: %w", err)
 	}
 
 	log.Printf("[ControlPlaneAgent] Node successfully re-registered with Control Plane. Received ScopeSnapshot with %d services and %d routes.\n",
@@ -546,7 +590,7 @@ func (a *ControlPlaneAgent) reconnectOnce(ctx context.Context, attempt int, retr
 	}
 
 	log.Println("[ControlPlaneAgent] Control plane reconnection complete. Resuming update stream.")
-	return true
+	return nil
 }
 
 // Close terminates the agent's connection and cancels any pending reconnection attempts.
