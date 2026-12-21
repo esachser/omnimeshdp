@@ -79,6 +79,10 @@ var (
 	ErrDeployServicesFailed         = errors.New("step 8 failed: could not read services to deploy")
 	ErrControlPlaneStreamingFailed  = errors.New("step 9 failed: control plane streaming interrupted")
 
+	// ErrConfigMissed means that a message from the control plane never arrived, so the
+	// configuration may be incomplete until a new snapshot is received.
+	ErrConfigMissed = errors.New("a configuration message from the control plane is missing")
+
 	// HTTP L7 inspection/injection errors per spec/http-headers.md
 	ErrInvalidHTTPConfig = errors.New("invalid HTTP L7 configuration")
 	ErrInvalidHeader     = errors.New("invalid HTTP header")
