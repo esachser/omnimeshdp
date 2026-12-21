@@ -31,14 +31,18 @@ func (f *fakeFinder) ListeningPID(port uint16) (uint64, error) {
 	return pid, nil
 }
 
-type fakeCerts map[uint64]string // pid -> SPIFFE ID
+type fakeCerts map[uint64][]string // pid -> SPIFFE IDs
 
-func (f fakeCerts) GetCertificateByPID(_ context.Context, pid uint64) (*tls.Certificate, string, error) {
-	id, ok := f[pid]
+func (f fakeCerts) GetCertificatesByPID(_ context.Context, pid uint64) (map[string]*tls.Certificate, error) {
+	ids, ok := f[pid]
 	if !ok {
-		return nil, "", domain.ErrSVIDNotFound
+		return nil, domain.ErrSVIDNotFound
 	}
-	return &tls.Certificate{Certificate: [][]byte{[]byte(id)}}, id, nil
+	certs := make(map[string]*tls.Certificate, len(ids))
+	for _, id := range ids {
+		certs[id] = &tls.Certificate{Certificate: [][]byte{[]byte(id)}}
+	}
+	return certs, nil
 }
 
 var services = []model.NodeServiceInfo{
@@ -55,12 +59,14 @@ func TestResolver_CertificateForSNI(t *testing.T) {
 		wantSvc string
 		wantErr error
 	}{
-		{"payments by its server name", model.ServiceSNI(paymentsID), fakeCerts{10: paymentsID, 11: billingID}, "payments-1", nil},
-		{"billing by its server name", model.ServiceSNI(billingID), fakeCerts{10: paymentsID, 11: billingID}, "billing-1", nil},
-		{"the process on the payments port holds another identity", model.ServiceSNI(paymentsID), fakeCerts{10: billingID, 11: billingID}, "", domain.ErrNoServiceForSNI},
-		{"SPIRE gives the process no SVID", model.ServiceSNI(paymentsID), fakeCerts{11: billingID}, "", domain.ErrNoServiceForSNI},
-		{"no server name", "", fakeCerts{10: paymentsID}, "", domain.ErrNoServiceForSNI},
-		{"a service this node does not run", model.ServiceSNI("spiffe://omnimesh.local/ns/prod/sa/admin"), fakeCerts{10: paymentsID, 11: billingID}, "", domain.ErrNoServiceForSNI},
+		{"payments by its server name", model.ServiceSNI(paymentsID), fakeCerts{10: {paymentsID}, 11: {billingID}}, "payments-1", nil},
+		{"billing by its server name", model.ServiceSNI(billingID), fakeCerts{10: {paymentsID}, 11: {billingID}}, "billing-1", nil},
+		{"the process on the payments port holds another identity", model.ServiceSNI(paymentsID), fakeCerts{10: {billingID}, 11: {billingID}}, "", domain.ErrNoServiceForSNI},
+		{"the process holds both identities, asked as payments", model.ServiceSNI(paymentsID), fakeCerts{10: {billingID, paymentsID}}, "payments-1", nil},
+		{"the process holds both identities, neither asked for", model.ServiceSNI("spiffe://omnimesh.local/ns/prod/sa/admin"), fakeCerts{10: {billingID, paymentsID}}, "", domain.ErrNoServiceForSNI},
+		{"SPIRE gives the process no SVID", model.ServiceSNI(paymentsID), fakeCerts{11: {billingID}}, "", domain.ErrNoServiceForSNI},
+		{"no server name", "", fakeCerts{10: {paymentsID}}, "", domain.ErrNoServiceForSNI},
+		{"a service this node does not run", model.ServiceSNI("spiffe://omnimesh.local/ns/prod/sa/admin"), fakeCerts{10: {paymentsID}, 11: {billingID}}, "", domain.ErrNoServiceForSNI},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -77,7 +83,10 @@ func TestResolver_CertificateForSNI(t *testing.T) {
 				t.Fatalf("CertificateForSNI() error = %v", err)
 			}
 			if svc.ID != tt.wantSvc || cert == nil {
-				t.Errorf("service = %q (cert %v), want %q", svc.ID, cert != nil, tt.wantSvc)
+				t.Fatalf("service = %q (cert %v), want %q", svc.ID, cert != nil, tt.wantSvc)
+			}
+			if id := string(cert.Certificate[0]); model.ServiceSNI(id) != tt.sni {
+				t.Errorf("certificate of %q answers the wrong server name", id)
 			}
 		})
 	}
@@ -86,7 +95,7 @@ func TestResolver_CertificateForSNI(t *testing.T) {
 // After a match, the next handshake for the same name checks that service first.
 func TestResolver_TriesLastMatchFirst(t *testing.T) {
 	finder := &fakeFinder{pidByPort: map[uint16]uint64{9000: 10, 9001: 11}}
-	r := NewResolver(finder, fakeCerts{10: paymentsID, 11: billingID})
+	r := NewResolver(finder, fakeCerts{10: {paymentsID}, 11: {billingID}})
 	sni := model.ServiceSNI(paymentsID)
 	if _, _, err := r.CertificateForSNI(context.Background(), sni, services); err != nil {
 		t.Fatal(err)

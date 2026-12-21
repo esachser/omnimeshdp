@@ -46,6 +46,10 @@ var (
 	// ErrSVIDNotFound indicates that no SVID could be resolved for the calling process.
 	ErrSVIDNotFound = errors.New("no SVID found for process")
 
+	// ErrAmbiguousIdentity means the calling process matches the SPIRE selectors of
+	// more than one identity, so the agent cannot tell which service is calling.
+	ErrAmbiguousIdentity = errors.New("process holds more than one identity")
+
 	// ErrDelegatedIdentityFailed indicates failure to communicate with SPIRE delegated identity API.
 	ErrDelegatedIdentityFailed = errors.New("failed to acquire delegated identity from spire")
 
