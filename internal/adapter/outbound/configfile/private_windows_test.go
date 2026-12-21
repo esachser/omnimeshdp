@@ -41,6 +41,12 @@ func TestSave_OnlyForTheAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Windows prints some accounts, such as the built-in Administrator, by a short name.
+	own, err := windows.SecurityDescriptorFromString("D:(A;;FA;;;" + user.String() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	userEntry := strings.TrimPrefix(own.String(), "D:(A;;FA")
 	for _, path := range []string{s.Path(), filepath.Dir(s.Path())} {
 		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 		if err != nil {
@@ -48,7 +54,7 @@ func TestSave_OnlyForTheAgent(t *testing.T) {
 		}
 		access := sd.String()
 		if n := strings.Count(access, "(A;"); n != 3 || !strings.Contains(access, "D:P") ||
-			!strings.Contains(access, ";SY)") || !strings.Contains(access, ";BA)") || !strings.Contains(access, user.String()) {
+			!strings.Contains(access, ";SY)") || !strings.Contains(access, ";BA)") || !strings.Contains(access, userEntry) {
 			t.Errorf("access list of %s = %s, want only SYSTEM, administrators and the agent's user", path, access)
 		}
 	}
