@@ -34,6 +34,14 @@ func ExpectedNodeSPIFFEID(template, trustDomain, nodeID string) (string, error) 
 	return strings.Replace(id, "{node_id}", nodeID, 1), nil
 }
 
+// ServiceProofAudience returns the audience of the JWT-SVIDs with which the node that
+// holds nodeSPIFFEID proves the services it announces. The control plane requires
+// exactly this value (NodeServiceInfo.identity_token in its agent.proto), so a token
+// taken from one node is of no use to another.
+func ServiceProofAudience(nodeSPIFFEID string) string {
+	return "omnimesh:announce:" + nodeSPIFFEID
+}
+
 // ValidateNodeID reports whether id can be used as a node id: 1 to 253 letters,
 // digits, '.', '-' or '_', and not "." or "..". The control plane applies the same
 // rule, so an id cannot change the path of a SPIFFE ID.

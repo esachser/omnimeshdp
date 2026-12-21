@@ -22,12 +22,15 @@ import (
 	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
 	delegatedidentityv1 "github.com/spiffe/spire-api-sdk/proto/spire/api/agent/delegatedidentity/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 var (
 	_ outbound.WorkloadSVIDProvider        = (*DelegatedWorkloadProvider)(nil)
 	_ outbound.WorkloadCertificateProvider = (*DelegatedWorkloadProvider)(nil)
+	_ outbound.WorkloadTokenProvider       = (*DelegatedWorkloadProvider)(nil)
 )
 
 const (
@@ -177,6 +180,48 @@ func (p *DelegatedWorkloadProvider) GetCertificatesByPID(ctx context.Context, pi
 		certs[svid.ID.String()] = cert
 	}
 	return certs, nil
+}
+
+// GetJWTSVIDsByPID returns new JWT-SVIDs of the process pid for audience, by SPIFFE ID.
+func (p *DelegatedWorkloadProvider) GetJWTSVIDsByPID(ctx context.Context, pid uint64, audience string) (map[string]string, error) {
+	if pid == 0 {
+		return nil, fmt.Errorf("%w: invalid pid 0", domain.ErrSVIDNotFound)
+	}
+	if p.client == nil {
+		return nil, fmt.Errorf("%w: client not initialized", domain.ErrDelegatedIdentityFailed)
+	}
+	startTime, startErr := p.startTime(pid)
+
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	resp, err := p.client.FetchJWTSVIDs(ctx, &delegatedidentityv1.FetchJWTSVIDsRequest{
+		Audience: []string{audience},
+		Pid:      int32(pid),
+	})
+	if status.Code(err) == codes.PermissionDenied {
+		return nil, fmt.Errorf("%w: SPIRE issued no JWT-SVID to PID %d: %v", domain.ErrSVIDNotFound, pid, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: FetchJWTSVIDs failed for PID %d: %v", domain.ErrDelegatedIdentityFailed, pid, err)
+	}
+
+	// As for certificates, the process id must still be the same process.
+	if startErr == nil {
+		after, err := p.startTime(pid)
+		if err != nil || after != startTime {
+			return nil, fmt.Errorf("%w: process %d ended during the lookup", domain.ErrSVIDNotFound, pid)
+		}
+	}
+
+	tokens := make(map[string]string, len(resp.GetSvids()))
+	for _, svid := range resp.GetSvids() {
+		id := "spiffe://" + svid.GetId().GetTrustDomain() + svid.GetId().GetPath()
+		tokens[id] = svid.GetToken()
+	}
+	if len(tokens) == 0 {
+		return nil, fmt.Errorf("%w: no JWT-SVID returned by SPIRE for PID %d", domain.ErrSVIDNotFound, pid)
+	}
+	return tokens, nil
 }
 
 // identityList names the identities of svids, for logs and errors.

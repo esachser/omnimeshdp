@@ -20,5 +20,8 @@ It must follow some steps and fail if any step fails.
 1. Use packet processsor to configure packet filtering.
 1. Read from config and files what services to deploy.
 1. Send and receive updates to/from Control Plane and update routing config and packet filtering.
+   - With SPIRE enabled, each service is announced with a JWT-SVID of the process listening on its port, for the audience `omnimesh:announce:<node SPIFFE ID>` (omnimeshcontrol RFC-0007). A service that cannot be proven yet, for example because it has not started, is logged once per reason, tried again every 5 seconds and announced when it can be proven. The others do not wait for it. A service without a `port` cannot be proven.
+   - After a reconnection the registration carries new proofs, because the control plane drops the routes of services it does not prove.
+   - The SPIRE agent must list this node's SPIFFE ID in `authorized_delegates`.
    - This should run until the application is stopped.
 1. Clean up and exit.

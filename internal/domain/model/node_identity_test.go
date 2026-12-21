@@ -42,3 +42,11 @@ func TestExpectedNodeSPIFFEID(t *testing.T) {
 		})
 	}
 }
+
+// The control plane compares this value exactly, so it must not change on one side only.
+func TestServiceProofAudience(t *testing.T) {
+	const want = "omnimesh:announce:spiffe://omnimesh.local/omnimesh/node/node-a"
+	if got := ServiceProofAudience("spiffe://omnimesh.local/omnimesh/node/node-a"); got != want {
+		t.Errorf("ServiceProofAudience() = %q, want %q", got, want)
+	}
+}

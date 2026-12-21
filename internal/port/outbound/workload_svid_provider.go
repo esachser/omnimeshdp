@@ -23,6 +23,13 @@ type WorkloadCertificateProvider interface {
 	GetCertificatesByPID(ctx context.Context, pid uint64) (map[string]*tls.Certificate, error)
 }
 
+// WorkloadTokenProvider returns the JWT-SVIDs of a local process, which prove to the
+// control plane that this node runs the service.
+type WorkloadTokenProvider interface {
+	// GetJWTSVIDsByPID returns new tokens of the process pid for audience, by SPIFFE ID.
+	GetJWTSVIDsByPID(ctx context.Context, pid uint64, audience string) (map[string]string, error)
+}
+
 // ListeningProcessFinder finds the local process that listens on a TCP port.
 type ListeningProcessFinder interface {
 	// ListeningPID returns the id of the one process listening on port.

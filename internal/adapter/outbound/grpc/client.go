@@ -108,16 +108,6 @@ func (c *Client) RegisterAndGetSnapshot(ctx context.Context, reg *model.NodeRegi
 		return nil, fmt.Errorf("stream is not connected")
 	}
 
-	services := make([]*omnimeshv1.NodeServiceInfo, len(reg.Services))
-	for i, s := range reg.Services {
-		services[i] = &omnimeshv1.NodeServiceInfo{
-			Namespace: s.Namespace,
-			Name:      s.Name,
-			Id:        s.ID,
-			Labels:    s.Labels,
-		}
-	}
-
 	initReq := &omnimeshv1.AgentStreamRequest{
 		Payload: &omnimeshv1.AgentStreamRequest_RegisterNode{
 			RegisterNode: &omnimeshv1.RegisterNodeRequest{
@@ -125,7 +115,7 @@ func (c *Client) RegisterAndGetSnapshot(ctx context.Context, reg *model.NodeRegi
 				Platform: reg.Platform,
 				Addr:     reg.Addr,
 				Labels:   reg.Labels,
-				Services: services,
+				Services: servicesToProto(reg.Services),
 				Target:   reg.Target,
 			},
 		},
@@ -158,6 +148,20 @@ func (c *Client) RegisterAndGetSnapshot(ctx context.Context, reg *model.NodeRegi
 	}
 }
 
+func servicesToProto(services []model.NodeServiceInfo) []*omnimeshv1.NodeServiceInfo {
+	out := make([]*omnimeshv1.NodeServiceInfo, len(services))
+	for i, s := range services {
+		out[i] = &omnimeshv1.NodeServiceInfo{
+			Namespace:     s.Namespace,
+			Name:          s.Name,
+			Id:            s.ID,
+			Labels:        s.Labels,
+			IdentityToken: s.IdentityToken,
+		}
+	}
+	return out
+}
+
 // SendServiceUpdates sends added and removed service definitions to the control plane.
 func (c *Client) SendServiceUpdates(ctx context.Context, added, removed []model.NodeServiceInfo) error {
 	c.mu.Lock()
@@ -168,25 +172,8 @@ func (c *Client) SendServiceUpdates(ctx context.Context, added, removed []model.
 		return fmt.Errorf("stream is not connected")
 	}
 
-	addedProto := make([]*omnimeshv1.NodeServiceInfo, len(added))
-	for i, s := range added {
-		addedProto[i] = &omnimeshv1.NodeServiceInfo{
-			Namespace: s.Namespace,
-			Name:      s.Name,
-			Id:        s.ID,
-			Labels:    s.Labels,
-		}
-	}
-
-	removedProto := make([]*omnimeshv1.NodeServiceInfo, len(removed))
-	for i, s := range removed {
-		removedProto[i] = &omnimeshv1.NodeServiceInfo{
-			Namespace: s.Namespace,
-			Name:      s.Name,
-			Id:        s.ID,
-			Labels:    s.Labels,
-		}
-	}
+	addedProto := servicesToProto(added)
+	removedProto := servicesToProto(removed)
 
 	req := &omnimeshv1.AgentStreamRequest{
 		Payload: &omnimeshv1.AgentStreamRequest_UpdateNodeServices{
