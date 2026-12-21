@@ -13,6 +13,7 @@ import (
 
 	omnimeshv1 "github.com/esachser/omnimeshcontrol/api/gen/omnimesh/v1"
 	"github.com/esachser/omnimeshdp/internal/domain/model"
+	"github.com/esachser/omnimeshdp/internal/port/inbound"
 	"github.com/esachser/omnimeshdp/internal/port/outbound"
 )
 
@@ -26,10 +27,10 @@ re-registers the node, retrieves an updated ScopeSnapshot, and resumes streaming
 
 // ControlPlaneAgent orchestrates node registration and telemetry/update streaming with omnimeshcontrol.
 type ControlPlaneAgent struct {
-	client           outbound.ControlPlaneClient
-	nodeID           string
-	target           string
-	retryInterval    time.Duration
+	client        outbound.ControlPlaneClient
+	nodeID        string
+	target        string
+	retryInterval time.Duration
 
 	mu               sync.Mutex
 	lastExternalAddr string
@@ -39,6 +40,15 @@ type ControlPlaneAgent struct {
 	onSnapshot       func(*omnimeshv1.ScopeSnapshot)
 	closeCh          chan struct{}
 	closed           bool
+
+	// Announcing services with a proof, see announce.go. Lock order: announceMu,
+	// updateMu, mu.
+	prover             inbound.ServiceProver
+	pending            map[string]string // service key -> why it is not proven yet
+	proofRetryInterval time.Duration
+	announceNow        chan struct{}
+	announceMu         sync.Mutex // one announcement round or reconnection at a time
+	updateMu           sync.Mutex // orders announcements and removals on the stream
 }
 
 // NewControlPlaneAgent constructs a new ControlPlaneAgent instance.
@@ -68,6 +78,10 @@ func NewControlPlaneAgent(client outbound.ControlPlaneClient) *ControlPlaneAgent
 		labels:        make(map[string]string),
 		lastHealth:    make(map[string]*omnimeshv1.HealthReport),
 		closeCh:       make(chan struct{}),
+
+		pending:            make(map[string]string),
+		proofRetryInterval: defaultProofRetryInterval,
+		announceNow:        make(chan struct{}, 1),
 	}
 }
 
@@ -87,6 +101,10 @@ func NewControlPlaneAgentWithConfig(client outbound.ControlPlaneClient, nodeID, 
 		labels:        make(map[string]string),
 		lastHealth:    make(map[string]*omnimeshv1.HealthReport),
 		closeCh:       make(chan struct{}),
+
+		pending:            make(map[string]string),
+		proofRetryInterval: defaultProofRetryInterval,
+		announceNow:        make(chan struct{}, 1),
 	}
 }
 
@@ -105,7 +123,9 @@ func (a *ControlPlaneAgent) SetSnapshotHandler(handler func(*omnimeshv1.ScopeSna
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.onSnapshot = handler
-	if setter, ok := a.client.(interface{ SetSnapshotHandler(func(*omnimeshv1.ScopeSnapshot)) }); ok {
+	if setter, ok := a.client.(interface {
+		SetSnapshotHandler(func(*omnimeshv1.ScopeSnapshot))
+	}); ok {
 		setter.SetSnapshotHandler(handler)
 	}
 }
@@ -137,6 +157,25 @@ func (a *ControlPlaneAgent) RegisterAndGetSnapshot(
 	externalAddr string,
 	services []model.NodeServiceInfo,
 ) (*omnimeshv1.ScopeSnapshot, error) {
+	a.mu.Lock()
+	if len(services) > 0 {
+		a.lastServices = services
+	}
+	needProof := a.prover != nil
+	if needProof {
+		a.markPendingLocked(services)
+	}
+	a.mu.Unlock()
+	if needProof {
+		services = nil // runAnnouncer announces them once they are proven
+		a.wakeAnnouncer()
+	}
+	return a.register(ctx, externalAddr, services)
+}
+
+// register sends the registration with services, which carry their proofs if the
+// control plane needs them.
+func (a *ControlPlaneAgent) register(ctx context.Context, externalAddr string, services []model.NodeServiceInfo) (*omnimeshv1.ScopeSnapshot, error) {
 	platform := runtime.GOOS
 	if platform != "windows" && platform != "linux" && platform != "darwin" {
 		platform = "linux"
@@ -153,9 +192,6 @@ func (a *ControlPlaneAgent) RegisterAndGetSnapshot(
 
 	a.mu.Lock()
 	a.lastExternalAddr = externalAddr
-	if len(services) > 0 {
-		a.lastServices = services
-	}
 	labelsCopy := make(map[string]string, len(a.labels))
 	for k, v := range a.labels {
 		labelsCopy[k] = v
@@ -244,12 +280,25 @@ func resolveOutboundIP() string {
 func (a *ControlPlaneAgent) SendDeployedServices(ctx context.Context, services []model.NodeServiceInfo) error {
 	a.mu.Lock()
 	a.lastServices = services
+	needProof := a.prover != nil
+	if needProof {
+		a.markPendingLocked(services)
+	}
 	a.mu.Unlock()
+	if needProof {
+		a.wakeAnnouncer()
+		return nil
+	}
 	return a.client.SendUpdateServices(ctx, services)
 }
 
-// SendServiceUpdates sends added and removed services to the Control Plane and updates tracked services.
+// SendServiceUpdates sends added and removed services to the Control Plane and updates
+// tracked services. When services need a proof, removals are sent now and additions
+// once they are proven.
 func (a *ControlPlaneAgent) SendServiceUpdates(ctx context.Context, added, removed []model.NodeServiceInfo) error {
+	a.updateMu.Lock()
+	defer a.updateMu.Unlock()
+
 	a.mu.Lock()
 	svcMap := make(map[string]model.NodeServiceInfo)
 	for _, s := range a.lastServices {
@@ -257,6 +306,7 @@ func (a *ControlPlaneAgent) SendServiceUpdates(ctx context.Context, added, remov
 	}
 	for _, s := range removed {
 		delete(svcMap, s.Key())
+		delete(a.pending, s.Key())
 		// Health reports name the route, which is the instance id or else the service name.
 		routeName := s.ID
 		if routeName == "" {
@@ -272,8 +322,19 @@ func (a *ControlPlaneAgent) SendServiceUpdates(ctx context.Context, added, remov
 		newList = append(newList, s)
 	}
 	a.lastServices = newList
+	needProof := a.prover != nil
+	if needProof {
+		a.markPendingLocked(added)
+	}
 	a.mu.Unlock()
 
+	if needProof {
+		a.wakeAnnouncer()
+		if len(removed) == 0 {
+			return nil
+		}
+		added = nil
+	}
 	return a.client.SendServiceUpdates(ctx, added, removed)
 }
 
@@ -299,6 +360,17 @@ func (a *ControlPlaneAgent) SendHealthReport(ctx context.Context, report *omnime
 // operating uninterrupted with its current routing status, and this agent
 // continuously attempts to reconnect in the background.
 func (a *ControlPlaneAgent) StreamUpdates(ctx context.Context, onUpdate func(*omnimeshv1.ScopeUpdate)) error {
+	a.mu.Lock()
+	needProof := a.prover != nil
+	a.mu.Unlock()
+	if needProof {
+		announceCtx, stop := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		wg.Go(func() { a.runAnnouncer(announceCtx) })
+		defer wg.Wait()
+		defer stop()
+	}
+
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -374,73 +446,97 @@ func (a *ControlPlaneAgent) reconnect(ctx context.Context) error {
 			return nil
 		}
 
-		log.Printf("[ControlPlaneAgent] Attempting to reconnect to Control Plane (attempt %d)...\n", attempt)
-
-		// Close any stale connection resources
-		_ = a.client.Close()
-
-		// Attempt to re-establish connection
-		if err := a.client.Connect(ctx); err != nil {
-			log.Printf("[ControlPlaneAgent] Reconnect attempt %d failed to connect: %v. Data plane remains active with current routes. Retrying in %v...\n",
-				attempt, err, retryInterval)
-			continue
+		if a.reconnectOnce(ctx, attempt, retryInterval) {
+			return nil
 		}
-		log.Println("[ControlPlaneAgent] Successfully re-established connection to Control Plane.")
-
-		// Retrieve stored node registration parameters
-		a.mu.Lock()
-		extAddr := a.lastExternalAddr
-		services := a.lastServices
-		snapshotHandler := a.onSnapshot
-		healthReports := make([]*omnimeshv1.HealthReport, 0, len(a.lastHealth))
-		for _, hr := range a.lastHealth {
-			healthReports = append(healthReports, hr)
-		}
-		a.mu.Unlock()
-
-		if extAddr == "" {
-			extAddr = "127.0.0.1:15008"
-		}
-
-		// Re-register node and obtain updated ScopeSnapshot
-		log.Println("[ControlPlaneAgent] Re-registering node with Control Plane...")
-		snapshot, err := a.RegisterAndGetSnapshot(ctx, extAddr, services)
-		if err != nil {
-			log.Printf("[ControlPlaneAgent] Reconnect attempt %d failed during node re-registration: %v. Data plane remains active with current routes. Retrying in %v...\n",
-				attempt, err, retryInterval)
-			continue
-		}
-
-		log.Printf("[ControlPlaneAgent] Node successfully re-registered with Control Plane. Received ScopeSnapshot with %d services and %d routes.\n",
-			len(snapshot.Services), len(snapshot.Routes))
-
-		// Apply newly received snapshot to update data plane routing tables
-		if snapshotHandler != nil && snapshot != nil {
-			log.Println("[ControlPlaneAgent] Applying updated ScopeSnapshot to data plane router.")
-			snapshotHandler(snapshot)
-		}
-
-		// Re-send deployed services if any were previously registered
-		if len(services) > 0 {
-			log.Printf("[ControlPlaneAgent] Re-sending %d deployed services to Control Plane...\n", len(services))
-			if err := a.client.SendServiceUpdates(ctx, services, nil); err != nil {
-				log.Printf("[ControlPlaneAgent] Warning: failed to re-send deployed services after reconnect: %v\n", err)
-			} else {
-				log.Println("[ControlPlaneAgent] Successfully re-sent deployed services to Control Plane.")
-			}
-		}
-
-		// Re-send health reports if any were tracked
-		for _, hr := range healthReports {
-			if err := a.client.SendHealthReport(ctx, hr); err != nil {
-				log.Printf("[ControlPlaneAgent] Warning: failed to re-send health report for %s/%s after reconnect: %v\n",
-					hr.Namespace, hr.ServiceName, err)
-			}
-		}
-
-		log.Println("[ControlPlaneAgent] Control plane reconnection complete. Resuming update stream.")
-		return nil
 	}
+}
+
+// reconnectOnce makes one attempt to connect, register and send the current state. It
+// reports whether the stream is ready again.
+func (a *ControlPlaneAgent) reconnectOnce(ctx context.Context, attempt int, retryInterval time.Duration) bool {
+	// runAnnouncer must not send on the new stream before the registration.
+	a.announceMu.Lock()
+	defer a.announceMu.Unlock()
+
+	log.Printf("[ControlPlaneAgent] Attempting to reconnect to Control Plane (attempt %d)...\n", attempt)
+
+	// Close any stale connection resources
+	_ = a.client.Close()
+
+	// Attempt to re-establish connection
+	if err := a.client.Connect(ctx); err != nil {
+		log.Printf("[ControlPlaneAgent] Reconnect attempt %d failed to connect: %v. Data plane remains active with current routes. Retrying in %v...\n",
+			attempt, err, retryInterval)
+		return false
+	}
+	log.Println("[ControlPlaneAgent] Successfully re-established connection to Control Plane.")
+
+	// Retrieve stored node registration parameters
+	a.mu.Lock()
+	extAddr := a.lastExternalAddr
+	services := a.lastServices
+	needProof := a.prover != nil
+	if needProof {
+		// The control plane drops every route this registration does not prove.
+		a.markPendingLocked(services)
+	}
+	snapshotHandler := a.onSnapshot
+	healthReports := make([]*omnimeshv1.HealthReport, 0, len(a.lastHealth))
+	for _, hr := range a.lastHealth {
+		healthReports = append(healthReports, hr)
+	}
+	a.mu.Unlock()
+
+	if extAddr == "" {
+		extAddr = "127.0.0.1:15008"
+	}
+
+	if needProof {
+		services = a.proveServices(ctx, services)
+	}
+
+	// Re-register node and obtain updated ScopeSnapshot
+	log.Println("[ControlPlaneAgent] Re-registering node with Control Plane...")
+	snapshot, err := a.register(ctx, extAddr, services)
+	if err != nil {
+		log.Printf("[ControlPlaneAgent] Reconnect attempt %d failed during node re-registration: %v. Data plane remains active with current routes. Retrying in %v...\n",
+			attempt, err, retryInterval)
+		return false
+	}
+
+	log.Printf("[ControlPlaneAgent] Node successfully re-registered with Control Plane. Received ScopeSnapshot with %d services and %d routes.\n",
+		len(snapshot.Services), len(snapshot.Routes))
+
+	// Apply newly received snapshot to update data plane routing tables
+	if snapshotHandler != nil && snapshot != nil {
+		log.Println("[ControlPlaneAgent] Applying updated ScopeSnapshot to data plane router.")
+		snapshotHandler(snapshot)
+	}
+
+	// Re-send deployed services if any were previously registered
+	if len(services) > 0 {
+		log.Printf("[ControlPlaneAgent] Re-sending %d deployed services to Control Plane...\n", len(services))
+		if err := a.client.SendServiceUpdates(ctx, services, nil); err != nil {
+			log.Printf("[ControlPlaneAgent] Warning: failed to re-send deployed services after reconnect: %v\n", err)
+		} else {
+			log.Println("[ControlPlaneAgent] Successfully re-sent deployed services to Control Plane.")
+			if needProof {
+				a.markAnnounced(a.stillWanted(services))
+			}
+		}
+	}
+
+	// Re-send health reports if any were tracked
+	for _, hr := range healthReports {
+		if err := a.client.SendHealthReport(ctx, hr); err != nil {
+			log.Printf("[ControlPlaneAgent] Warning: failed to re-send health report for %s/%s after reconnect: %v\n",
+				hr.Namespace, hr.ServiceName, err)
+		}
+	}
+
+	log.Println("[ControlPlaneAgent] Control plane reconnection complete. Resuming update stream.")
+	return true
 }
 
 // Close terminates the agent's connection and cancels any pending reconnection attempts.

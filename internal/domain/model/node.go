@@ -19,6 +19,10 @@ type NodeServiceInfo struct {
 	Protocol    string             `json:"protocol,omitempty"`
 	Labels      map[string]string  `json:"labels"`
 	HealthCheck *HealthCheckConfig `json:"health_check,omitempty"`
+
+	// IdentityToken proves to the control plane that this node runs the service. It is
+	// set only on the copy that is announced, never read from configuration.
+	IdentityToken string `json:"-"`
 }
 
 // Address returns the resolved "host:port" for dialing the local service instance.

@@ -252,8 +252,15 @@ func validTestConfig() *model.AppConfig {
 	return cfg
 }
 
+// fixedListener says one process listens on every port.
+type fixedListener uint64
+
+func (f fixedListener) ListeningPID(uint16) (uint64, error) { return uint64(f), nil }
+
 func TestOrchestrator_FullSuccessfulFlow(t *testing.T) {
 	cfg := validTestConfig()
+	// With SPIRE enabled, a service is announced only with a token of its process.
+	cfg.Services = []model.NodeServiceInfo{{Namespace: "default", Name: "test-service", ID: "srv-1", Port: 8080}}
 	mockProc := &mockPacketProcessor{}
 	mockCP := &mockControlPlaneClient{}
 
@@ -271,6 +278,8 @@ func TestOrchestrator_FullSuccessfulFlow(t *testing.T) {
 			tlsFactoryCalled = true
 			return &mockTLSProvider{}, io.NopCloser(nil), nil
 		}),
+		orchestrator.WithWorkloadSVIDProvider(&mockWorkloadSVIDProvider{}),
+		orchestrator.WithListeningProcessFinder(fixedListener(42)),
 		orchestrator.WithControlPlaneClientFactory(func(addr string, tlsProvider outbound.TLSConfigProvider) outbound.ControlPlaneClient {
 			return mockCP
 		}),
@@ -289,9 +298,9 @@ func TestOrchestrator_FullSuccessfulFlow(t *testing.T) {
 	// Wait for the last steps: the packet processor runs and the update stream is open.
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		mockCP.mu.Lock()
-		streaming := mockCP.streamUpdatesCalled
+		ready := mockCP.streamUpdatesCalled && mockCP.sendServicesCalled
 		mockCP.mu.Unlock()
-		if streaming && mockProc.isRunCalled() {
+		if ready && mockProc.isRunCalled() {
 			break
 		}
 	}
@@ -313,6 +322,10 @@ func TestOrchestrator_FullSuccessfulFlow(t *testing.T) {
 	}
 	if !mockCP.sendServicesCalled {
 		t.Errorf("expected SendUpdateServices in Step 9")
+	}
+	const wantToken = "token for omnimesh:announce:spiffe://omnimesh.local/omnimesh/node/node-1"
+	if len(mockCP.servicesSent) != 1 || mockCP.servicesSent[0].IdentityToken != wantToken {
+		t.Errorf("services sent = %+v, want one with %q", mockCP.servicesSent, wantToken)
 	}
 	if !mockCP.streamUpdatesCalled {
 		t.Errorf("expected StreamUpdates in Step 9")
@@ -1070,6 +1083,10 @@ func (m *mockWorkloadSVIDProvider) GetClientTLSConfigByPID(ctx context.Context, 
 
 func (m *mockWorkloadSVIDProvider) GetCertificatesByPID(ctx context.Context, pid uint64) (map[string]*tls.Certificate, error) {
 	return map[string]*tls.Certificate{"spiffe://omnimesh.local/ns/default/sa/test-service": {}}, nil
+}
+
+func (m *mockWorkloadSVIDProvider) GetJWTSVIDsByPID(ctx context.Context, pid uint64, audience string) (map[string]string, error) {
+	return map[string]string{"spiffe://omnimesh.local/ns/default/sa/test-service": "token for " + audience}, nil
 }
 
 type testCloser struct {

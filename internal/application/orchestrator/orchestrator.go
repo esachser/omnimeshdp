@@ -277,6 +277,42 @@ func NewOrchestrator(opts ...Option) *Orchestrator {
 	return o
 }
 
+// nodeSPIFFEID returns the SPIFFE ID the control plane expects of this node.
+func (o *Orchestrator) nodeSPIFFEID() (string, error) {
+	trustDomain := o.config.Spire.TrustDomain
+	if trustDomain == "" {
+		if id, ok := model.ParseSPIFFEIdentity(o.config.Spire.ServerSVID); ok {
+			trustDomain = id.TrustDomain
+		}
+	}
+	return model.ExpectedNodeSPIFFEID(o.config.ControlPlane.NodeIdentityTemplate, trustDomain, o.config.ControlPlane.NodeID)
+}
+
+// serviceProver returns how this node proves its services to the control plane, or nil
+// without SPIRE, where the control plane asks for no proof.
+func (o *Orchestrator) serviceProver() (inbound.ServiceProver, error) {
+	if o.config.Spire.Disabled {
+		return nil, nil
+	}
+	tokens, ok := o.svidProvider.(outbound.WorkloadTokenProvider)
+	if !ok {
+		return nil, fmt.Errorf("%w: the SVID provider cannot give service tokens", domain.ErrSpireConnectionFailed)
+	}
+	nodeID, err := o.nodeSPIFFEID()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", domain.ErrNodeIdentityMismatch, err)
+	}
+	return serviceidentity.NewProver(o.processFinder(), tokens, model.ServiceProofAudience(nodeID)), nil
+}
+
+// processFinder returns how local service processes are found.
+func (o *Orchestrator) processFinder() outbound.ListeningProcessFinder {
+	if o.listeningProcesses != nil {
+		return o.listeningProcesses
+	}
+	return procinfo.ListenerFinder{}
+}
+
 // checkNodeIdentity stops the agent when its own SVID is not the identity of its
 // configured node id. The control plane would refuse it on every connection
 // attempt, so this says why at once (RFC-0007 in omnimeshcontrol). Providers that
@@ -286,13 +322,7 @@ func (o *Orchestrator) checkNodeIdentity(provider outbound.TLSConfigProvider) er
 	if !ok {
 		return nil
 	}
-	trustDomain := o.config.Spire.TrustDomain
-	if trustDomain == "" {
-		if id, ok := model.ParseSPIFFEIdentity(o.config.Spire.ServerSVID); ok {
-			trustDomain = id.TrustDomain
-		}
-	}
-	want, err := model.ExpectedNodeSPIFFEID(o.config.ControlPlane.NodeIdentityTemplate, trustDomain, o.config.ControlPlane.NodeID)
+	want, err := o.nodeSPIFFEID()
 	if err != nil {
 		return fmt.Errorf("%w: %w", domain.ErrNodeIdentityMismatch, err)
 	}
@@ -471,11 +501,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			_ = extLn.Close()
 			return fmt.Errorf("%w: the SVID provider cannot give service certificates", domain.ErrSpireConnectionFailed)
 		}
-		finder := o.listeningProcesses
-		if finder == nil {
-			finder = procinfo.ListenerFinder{}
-		}
-		o.serverSideService.SetServiceCertificates(serviceidentity.NewResolver(finder, certs))
+		o.serverSideService.SetServiceCertificates(serviceidentity.NewResolver(o.processFinder(), certs))
 	}
 	if o.telemetry != nil {
 		o.serverSideService.SetTelemetry(o.telemetry)
@@ -537,6 +563,14 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 	if len(o.config.ControlPlane.Labels) > 0 {
 		o.controlPlaneAgent.SetLabels(o.config.ControlPlane.Labels)
+	}
+
+	prover, err := o.serviceProver()
+	if err != nil {
+		return err
+	}
+	if prover != nil {
+		o.controlPlaneAgent.SetServiceProver(prover)
 	}
 
 	if err := o.controlPlaneAgent.Connect(ctx); err != nil {

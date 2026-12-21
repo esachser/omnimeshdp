@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Package serviceidentity lets the receiving agent answer a tunnel as the
-// destination service: it presents the SVID of the process that listens on the
-// service's port, so only a node that really runs the service can complete the
-// handshake (RFC-0007, roadmap E04-3).
+// Package serviceidentity uses the identity of the process that listens on a
+// service's port, so only a node that really runs the service can act for it
+// (RFC-0007). The Resolver answers tunnels with that process's SVID (roadmap E04-3),
+// and the Prover proves the service to the control plane with its JWT-SVID (E06-2).
 package serviceidentity
 
 import (
@@ -94,10 +94,7 @@ func certificateFor(sni string, certs map[string]*tls.Certificate) *tls.Certific
 }
 
 func (r *Resolver) serviceCertificates(ctx context.Context, svc model.NodeServiceInfo) (map[string]*tls.Certificate, error) {
-	if svc.Port <= 0 || svc.Port > 65535 {
-		return nil, fmt.Errorf("no port")
-	}
-	pid, err := r.finder.ListeningPID(uint16(svc.Port))
+	pid, err := servicePID(r.finder, svc)
 	if err != nil {
 		return nil, err
 	}
