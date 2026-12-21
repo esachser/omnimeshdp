@@ -3,24 +3,31 @@
 package spiffe
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
+	"log"
 	"math/big"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/esachser/omnimeshdp/internal/domain"
+	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	delegatedidentityv1 "github.com/spiffe/spire-api-sdk/proto/spire/api/agent/delegatedidentity/v1"
 	spiretypes "github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 	"google.golang.org/grpc"
 )
 
-// fakeProcesses maps a process id to the start time and identity of its process.
+// fakeProcesses maps a process id to the start time and identity of its process. A
+// process with several identities has them separated by spaces.
 type fakeProcesses map[uint64]struct {
 	start uint64
 	id    string
@@ -59,9 +66,11 @@ func (f *fakeSPIRE) SubscribeToX509SVIDs(_ context.Context, req *delegatedidenti
 	if f.onCall != nil {
 		f.onCall()
 	}
-	return fakeStream{response: &delegatedidentityv1.SubscribeToX509SVIDsResponse{
-		X509Svids: []*delegatedidentityv1.X509SVIDWithKey{f.issue(process.id)},
-	}}, nil
+	response := &delegatedidentityv1.SubscribeToX509SVIDsResponse{}
+	for _, id := range strings.Fields(process.id) {
+		response.X509Svids = append(response.X509Svids, f.issue(id))
+	}
+	return fakeStream{response: response}, nil
 }
 
 func (f *fakeSPIRE) issue(id string) *delegatedidentityv1.X509SVIDWithKey {
@@ -108,12 +117,12 @@ func newTestProvider(t *testing.T, processes fakeProcesses) (*DelegatedWorkloadP
 
 func wantIdentity(t *testing.T, provider *DelegatedWorkloadProvider, pid uint64, want string) {
 	t.Helper()
-	_, got, err := provider.GetCertificateByPID(context.Background(), pid)
+	certs, err := provider.GetCertificatesByPID(context.Background(), pid)
 	if err != nil {
-		t.Fatalf("GetCertificateByPID(%d) error = %v", pid, err)
+		t.Fatalf("GetCertificatesByPID(%d) error = %v", pid, err)
 	}
-	if got != want {
-		t.Errorf("GetCertificateByPID(%d) identity = %q, want %q", pid, got, want)
+	if len(certs) != 1 || certs[want] == nil {
+		t.Errorf("GetCertificatesByPID(%d) = %d certificates, want only %q", pid, len(certs), want)
 	}
 }
 
@@ -145,8 +154,8 @@ func TestDelegatedWorkloadProvider_ProcessReplacedDuringLookup(t *testing.T) {
 		}{start: 200, id: billingID}
 	}
 
-	if _, id, err := provider.GetCertificateByPID(context.Background(), 7); !errors.Is(err, domain.ErrSVIDNotFound) {
-		t.Errorf("identity = %q, error = %v; want ErrSVIDNotFound", id, err)
+	if certs, err := provider.GetCertificatesByPID(context.Background(), 7); !errors.Is(err, domain.ErrSVIDNotFound) {
+		t.Errorf("%d certificates, error = %v; want ErrSVIDNotFound", len(certs), err)
 	}
 	spire.onCall = nil
 	wantIdentity(t, provider, 7, billingID)
@@ -199,5 +208,63 @@ func TestDelegatedWorkloadProvider_ClientNeedsTrustBundle(t *testing.T) {
 	provider, _ := newTestProvider(t, fakeProcesses{})
 	if _, _, err := provider.GetClientTLSConfigByPID(context.Background(), 7); !errors.Is(err, domain.ErrNoTrustBundle) {
 		t.Fatalf("GetClientTLSConfigByPID without a bundle: error = %v, want ErrNoTrustBundle", err)
+	}
+}
+
+// A process that matches the selectors of two services keeps both certificates for the
+// receiving side, but cannot call out: the agent cannot tell which service is calling.
+func TestDelegatedWorkloadProvider_ProcessWithSeveralIdentities(t *testing.T) {
+	tests := []struct {
+		name        string
+		ids         []string
+		wantCerts   int
+		wantCallErr error
+		wantWarning bool
+	}{
+		{"one identity", []string{ordersID}, 1, nil, false},
+		{"one identity from two entries", []string{ordersID, ordersID}, 1, nil, false},
+		{"two identities", []string{ordersID, billingID}, 2, domain.ErrAmbiguousIdentity, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+			processes := fakeProcesses{7: {start: 100, id: strings.Join(tt.ids, " ")}}
+			spire := &fakeSPIRE{t: t, processes: processes, lifetime: time.Hour}
+			bundle := x509bundle.New(spiffeid.RequireTrustDomainFromString("omnimesh.local"))
+			provider := NewDelegatedWorkloadProviderWithClient(spire, bundle, "omnimesh.local", WithProcessStartTime(processes.startTime))
+
+			certs, err := provider.GetCertificatesByPID(context.Background(), 7)
+			if err != nil || len(certs) != tt.wantCerts {
+				t.Fatalf("GetCertificatesByPID = %d certificates, error %v; want %d", len(certs), err, tt.wantCerts)
+			}
+			for _, id := range tt.ids {
+				if cert := certs[id]; cert == nil || cert.Leaf.URIs[0].String() != id {
+					t.Errorf("no certificate of %q under its own identity", id)
+				}
+			}
+
+			_, id, err := provider.GetClientTLSConfigByPID(context.Background(), 7)
+			if !errors.Is(err, tt.wantCallErr) {
+				t.Fatalf("GetClientTLSConfigByPID error = %v, want %v", err, tt.wantCallErr)
+			}
+			if tt.wantCallErr == nil && id != ordersID {
+				t.Errorf("caller identity = %q, want %q", id, ordersID)
+			}
+			if tt.wantCallErr != nil && !(strings.Contains(err.Error(), ordersID) && strings.Contains(err.Error(), billingID)) {
+				t.Errorf("error %q does not name both identities", err)
+			}
+
+			// The second lookup came from the cache, so the warning is logged once.
+			want := 0
+			if tt.wantWarning {
+				want = 1
+			}
+			if got := strings.Count(logged.String(), "not expected"); got != want {
+				t.Errorf("%d warnings logged, want %d: %s", got, want, logged.String())
+			}
+		})
 	}
 }

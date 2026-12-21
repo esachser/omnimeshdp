@@ -6,7 +6,10 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log"
 	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +25,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-var _ outbound.WorkloadSVIDProvider = (*DelegatedWorkloadProvider)(nil)
+var (
+	_ outbound.WorkloadSVIDProvider        = (*DelegatedWorkloadProvider)(nil)
+	_ outbound.WorkloadCertificateProvider = (*DelegatedWorkloadProvider)(nil)
+)
 
 const (
 	// cacheExpiryMargin is how long before its end a certificate is renewed.
@@ -31,13 +37,12 @@ const (
 	svidCacheSweepInterval = time.Minute
 )
 
-// cachedSVID is the certificate of one process. The process id alone does not identify
-// the process, because the system gives it to another one later.
-type cachedSVID struct {
+// cachedSVIDs are the certificates of one process, one per SPIFFE ID. The process id
+// alone does not identify the process, because the system gives it to another one later.
+type cachedSVIDs struct {
 	startTime uint64
-	svid      *x509svid.SVID
-	expiresAt time.Time
-	serial    string
+	svids     []*x509svid.SVID
+	expiresAt time.Time // of the first certificate to expire
 }
 
 // DelegatedWorkloadProvider retrieves workload SVIDs and mTLS configs from the SPIRE Agent Delegated Identity API.
@@ -46,7 +51,7 @@ type DelegatedWorkloadProvider struct {
 	client       delegatedidentityv1.DelegatedIdentityClient
 	bundleSource x509bundle.Source
 	trustDomain  spiffeid.TrustDomain
-	cache        map[uint64]*cachedSVID
+	cache        map[uint64]*cachedSVIDs
 	cacheMu      sync.RWMutex
 	lastSweep    time.Time // protected by cacheMu
 	metrics      outbound.MetricRecorder
@@ -114,7 +119,7 @@ func NewDelegatedWorkloadProviderWithClient(
 		client:       client,
 		bundleSource: bundleSource,
 		trustDomain:  td,
-		cache:        make(map[uint64]*cachedSVID),
+		cache:        make(map[uint64]*cachedSVIDs),
 		startTime:    procinfo.StartTime,
 		now:          time.Now,
 	}
@@ -136,33 +141,52 @@ func (p *DelegatedWorkloadProvider) SetMetrics(metrics outbound.MetricRecorder) 
 
 // GetClientTLSConfigByPID queries the SPIRE Agent Delegated Identity API for the SVID corresponding to the PID,
 // and returns a *tls.Config ready for mTLS client connection along with the SPIFFE ID string.
-// Without a trust bundle the server cannot be verified, so it returns an error.
+// Without a trust bundle the server cannot be verified, so it returns an error. So does
+// a process with several identities: picking one could give the caller the permissions
+// of another service.
 func (p *DelegatedWorkloadProvider) GetClientTLSConfigByPID(ctx context.Context, pid uint64) (*tls.Config, string, error) {
 	if p.bundleSource == nil {
 		return nil, "", fmt.Errorf("%w: refusing an unverified mTLS client", domain.ErrNoTrustBundle)
 	}
-	svid, err := p.svidByPID(ctx, pid)
+	svids, err := p.svidsByPID(ctx, pid)
 	if err != nil {
 		return nil, "", err
 	}
+	if len(svids) > 1 {
+		return nil, "", fmt.Errorf("%w: PID %d holds %s", domain.ErrAmbiguousIdentity, pid, identityList(svids))
+	}
+	svid := svids[0]
 	tlsConfig := tlsconfig.MTLSClientConfig(svid, p.bundleSource, p.peerAuthorizer())
 	tlsConfig.NextProtos = []string{"h2"}
 	return tlsConfig, svid.ID.String(), nil
 }
 
-// GetCertificateByPID returns the SVID of the process pid as a TLS certificate,
-// with its SPIFFE ID. The receiving agent presents it as the destination
-// service's identity (RFC-0007).
-func (p *DelegatedWorkloadProvider) GetCertificateByPID(ctx context.Context, pid uint64) (*tls.Certificate, string, error) {
-	svid, err := p.svidByPID(ctx, pid)
+// GetCertificatesByPID returns the SVIDs of the process pid as TLS certificates, by
+// SPIFFE ID. The receiving agent presents the one of the destination service (RFC-0007).
+func (p *DelegatedWorkloadProvider) GetCertificatesByPID(ctx context.Context, pid uint64) (map[string]*tls.Certificate, error) {
+	svids, err := p.svidsByPID(ctx, pid)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	cert := &tls.Certificate{PrivateKey: svid.PrivateKey, Leaf: svid.Certificates[0]}
-	for _, c := range svid.Certificates {
-		cert.Certificate = append(cert.Certificate, c.Raw)
+	certs := make(map[string]*tls.Certificate, len(svids))
+	for _, svid := range svids {
+		cert := &tls.Certificate{PrivateKey: svid.PrivateKey, Leaf: svid.Certificates[0]}
+		for _, c := range svid.Certificates {
+			cert.Certificate = append(cert.Certificate, c.Raw)
+		}
+		certs[svid.ID.String()] = cert
 	}
-	return cert, svid.ID.String(), nil
+	return certs, nil
+}
+
+// identityList names the identities of svids, for logs and errors.
+func identityList(svids []*x509svid.SVID) string {
+	ids := make([]string, len(svids))
+	for i, svid := range svids {
+		ids[i] = svid.ID.String()
+	}
+	slices.Sort(ids)
+	return strings.Join(ids, ", ")
 }
 
 func (p *DelegatedWorkloadProvider) peerAuthorizer() tlsconfig.Authorizer {
@@ -172,9 +196,9 @@ func (p *DelegatedWorkloadProvider) peerAuthorizer() tlsconfig.Authorizer {
 	return tlsconfig.AuthorizeAny()
 }
 
-// svidByPID returns the SVID of the process pid, from the cache when it is still
-// valid for the same process.
-func (p *DelegatedWorkloadProvider) svidByPID(ctx context.Context, pid uint64) (*x509svid.SVID, error) {
+// svidsByPID returns the SVIDs of the process pid, one per SPIFFE ID and at least one,
+// from the cache when they are still valid for the same process.
+func (p *DelegatedWorkloadProvider) svidsByPID(ctx context.Context, pid uint64) ([]*x509svid.SVID, error) {
 	if pid == 0 {
 		return nil, fmt.Errorf("%w: invalid pid 0", domain.ErrSVIDNotFound)
 	}
@@ -190,103 +214,112 @@ func (p *DelegatedWorkloadProvider) svidByPID(ctx context.Context, pid uint64) (
 	metrics := p.metrics
 	p.cacheMu.RUnlock()
 
-	var svid *x509svid.SVID
-	var prevSerial string
+	var previous []*x509svid.SVID
 	if ok && startErr == nil && cached.startTime == startTime {
-		prevSerial = cached.serial
 		if now.Before(cached.expiresAt) {
-			svid = cached.svid
+			return cached.svids, nil
+		}
+		previous = cached.svids
+	}
+
+	svids, expiresAt, err := p.fetchSVIDs(ctx, pid)
+	if err != nil {
+		return nil, err
+	}
+
+	// SPIRE looked the process up by its id alone. If the process changed meanwhile,
+	// the certificates may belong to either one.
+	if startErr == nil {
+		after, err := p.startTime(pid)
+		if err != nil || after != startTime {
+			return nil, fmt.Errorf("%w: process %d ended during the lookup", domain.ErrSVIDNotFound, pid)
 		}
 	}
 
-	if svid == nil {
-		if p.client == nil {
-			return nil, fmt.Errorf("%w: client not initialized", domain.ErrDelegatedIdentityFailed)
-		}
+	if len(svids) > 1 {
+		log.Printf("Warning: process %d matches the SPIRE selectors of %d identities, which is not expected: %s. "+
+			"Outgoing mesh connections of this process are refused; make the selectors of these services more specific\n",
+			pid, len(svids), identityList(svids))
+	}
+	recordSVIDMetrics(ctx, metrics, svids, previous)
 
-		streamCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
+	cacheExpiry := expiresAt.Add(-cacheExpiryMargin)
+	if startErr == nil && cacheExpiry.After(now) {
+		p.cacheMu.Lock()
+		p.cache[pid] = &cachedSVIDs{startTime: startTime, svids: svids, expiresAt: cacheExpiry}
+		p.cacheMu.Unlock()
+	}
+	return svids, nil
+}
 
-		req := &delegatedidentityv1.SubscribeToX509SVIDsRequest{
-			Pid: int32(pid),
-		}
+// fetchSVIDs asks SPIRE for the SVIDs of the process pid. It keeps one per SPIFFE ID
+// and returns when the first of them expires.
+func (p *DelegatedWorkloadProvider) fetchSVIDs(ctx context.Context, pid uint64) ([]*x509svid.SVID, time.Time, error) {
+	if p.client == nil {
+		return nil, time.Time{}, fmt.Errorf("%w: client not initialized", domain.ErrDelegatedIdentityFailed)
+	}
 
-		stream, err := p.client.SubscribeToX509SVIDs(streamCtx, req)
-		if err != nil {
-			return nil, fmt.Errorf("%w: SubscribeToX509SVIDs failed for PID %d: %v", domain.ErrDelegatedIdentityFailed, pid, err)
-		}
+	streamCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 
-		resp, err := stream.Recv()
-		if err != nil {
-			return nil, fmt.Errorf("%w: failed to receive SVID stream for PID %d: %v", domain.ErrDelegatedIdentityFailed, pid, err)
-		}
+	stream, err := p.client.SubscribeToX509SVIDs(streamCtx, &delegatedidentityv1.SubscribeToX509SVIDsRequest{
+		Pid: int32(pid),
+	})
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%w: SubscribeToX509SVIDs failed for PID %d: %v", domain.ErrDelegatedIdentityFailed, pid, err)
+	}
+	resp, err := stream.Recv()
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%w: failed to receive SVID stream for PID %d: %v", domain.ErrDelegatedIdentityFailed, pid, err)
+	}
+	if len(resp.GetX509Svids()) == 0 {
+		return nil, time.Time{}, fmt.Errorf("%w: no SVID returned by SPIRE for PID %d", domain.ErrSVIDNotFound, pid)
+	}
 
-		svids := resp.GetX509Svids()
-		if len(svids) == 0 || svids[0].GetX509Svid() == nil {
-			return nil, fmt.Errorf("%w: no SVID returned by SPIRE for PID %d", domain.ErrSVIDNotFound, pid)
-		}
-
-		svidWithKey := svids[0]
-		rawChain := svidWithKey.GetX509Svid().GetCertChain()
+	var (
+		svids     []*x509svid.SVID
+		expiresAt time.Time
+		seen      = make(map[spiffeid.ID]bool)
+	)
+	for _, withKey := range resp.GetX509Svids() {
+		rawChain := withKey.GetX509Svid().GetCertChain()
 		if len(rawChain) == 0 {
-			return nil, fmt.Errorf("%w: empty certificate chain for PID %d", domain.ErrSVIDNotFound, pid)
+			return nil, time.Time{}, fmt.Errorf("%w: empty certificate chain for PID %d", domain.ErrSVIDNotFound, pid)
 		}
-
-		var certBytes []byte
-		for _, c := range rawChain {
-			certBytes = append(certBytes, c...)
-		}
-
-		parsedSVID, err := x509svid.ParseRaw(certBytes, svidWithKey.GetX509SvidKey())
+		svid, err := x509svid.ParseRaw(slices.Concat(rawChain...), withKey.GetX509SvidKey())
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse SVID raw credentials for PID %d: %w", pid, err)
+			return nil, time.Time{}, fmt.Errorf("failed to parse SVID raw credentials for PID %d: %w", pid, err)
 		}
-		svid = parsedSVID
-
-		// SPIRE looked the process up by its id alone. If the process changed meanwhile,
-		// the certificate may belong to either one.
-		if startErr == nil {
-			after, err := p.startTime(pid)
-			if err != nil || after != startTime {
-				return nil, fmt.Errorf("%w: process %d ended during the lookup", domain.ErrSVIDNotFound, pid)
-			}
+		// Two registration entries may give the same identity; that is not ambiguous.
+		if seen[svid.ID] {
+			continue
 		}
-
-		expiresAt := time.Unix(svidWithKey.GetX509Svid().GetExpiresAt(), 0)
-		var newSerial string
-		if len(svid.Certificates) > 0 && svid.Certificates[0].SerialNumber != nil {
-			newSerial = svid.Certificates[0].SerialNumber.String()
-		}
-		if metrics != nil {
-			spiffeID := svid.ID.String()
-			expirySec := time.Until(expiresAt).Seconds()
-			if expirySec < 0 {
-				expirySec = 0
-			}
-			metrics.RecordGauge(ctx, outbound.MetricMTLSSVIDExpirySeconds, expirySec,
-				outbound.MetricAttrSPIFFEIDAttr(spiffeID),
-			)
-			if prevSerial != "" && newSerial != "" && prevSerial != newSerial {
-				metrics.AddCounter(ctx, outbound.MetricMTLSSVIDRotationsTotal, 1,
-					outbound.MetricAttrSPIFFEIDAttr(spiffeID),
-				)
-			}
-		}
-
-		cacheExpiry := expiresAt.Add(-cacheExpiryMargin)
-		if startErr == nil && cacheExpiry.After(now) {
-			p.cacheMu.Lock()
-			p.cache[pid] = &cachedSVID{
-				startTime: startTime,
-				svid:      svid,
-				expiresAt: cacheExpiry,
-				serial:    newSerial,
-			}
-			p.cacheMu.Unlock()
+		seen[svid.ID] = true
+		svids = append(svids, svid)
+		expiry := time.Unix(withKey.GetX509Svid().GetExpiresAt(), 0)
+		if expiresAt.IsZero() || expiry.Before(expiresAt) {
+			expiresAt = expiry
 		}
 	}
+	return svids, expiresAt, nil
+}
 
-	return svid, nil
+// recordSVIDMetrics reports when each new certificate expires, and a rotation for each
+// identity whose certificate differs from the previous one.
+func recordSVIDMetrics(ctx context.Context, metrics outbound.MetricRecorder, svids, previous []*x509svid.SVID) {
+	if metrics == nil {
+		return
+	}
+	for _, svid := range svids {
+		id := outbound.MetricAttrSPIFFEIDAttr(svid.ID.String())
+		leaf := svid.Certificates[0]
+		metrics.RecordGauge(ctx, outbound.MetricMTLSSVIDExpirySeconds, max(0, time.Until(leaf.NotAfter).Seconds()), id)
+		for _, old := range previous {
+			if old.ID == svid.ID && old.Certificates[0].SerialNumber.Cmp(leaf.SerialNumber) != 0 {
+				metrics.AddCounter(ctx, outbound.MetricMTLSSVIDRotationsTotal, 1, id)
+			}
+		}
+	}
 }
 
 // sweepCache forgets certificates that expired and those of processes that ended, so
@@ -302,7 +335,7 @@ func (p *DelegatedWorkloadProvider) sweepCache(now time.Time) {
 	p.cacheMu.Unlock()
 
 	// Ask the system about the processes without holding the lock.
-	maps.DeleteFunc(entries, func(pid uint64, entry *cachedSVID) bool {
+	maps.DeleteFunc(entries, func(pid uint64, entry *cachedSVIDs) bool {
 		startTime, err := p.startTime(pid)
 		return err == nil && startTime == entry.startTime && now.Before(entry.expiresAt)
 	})
@@ -319,7 +352,7 @@ func (p *DelegatedWorkloadProvider) sweepCache(now time.Time) {
 // Close closes the underlying gRPC client connection to the SPIRE Agent.
 func (p *DelegatedWorkloadProvider) Close() error {
 	p.cacheMu.Lock()
-	p.cache = make(map[uint64]*cachedSVID)
+	p.cache = make(map[uint64]*cachedSVIDs)
 	p.cacheMu.Unlock()
 
 	if p.conn != nil {

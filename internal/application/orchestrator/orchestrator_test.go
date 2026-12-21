@@ -1068,8 +1068,8 @@ func (m *mockWorkloadSVIDProvider) GetClientTLSConfigByPID(ctx context.Context, 
 	return &tls.Config{}, "spiffe://omnimesh.local/ns/default/sa/test-service", nil
 }
 
-func (m *mockWorkloadSVIDProvider) GetCertificateByPID(ctx context.Context, pid uint64) (*tls.Certificate, string, error) {
-	return &tls.Certificate{}, "spiffe://omnimesh.local/ns/default/sa/test-service", nil
+func (m *mockWorkloadSVIDProvider) GetCertificatesByPID(ctx context.Context, pid uint64) (map[string]*tls.Certificate, error) {
+	return map[string]*tls.Certificate{"spiffe://omnimesh.local/ns/default/sa/test-service": {}}, nil
 }
 
 type testCloser struct {

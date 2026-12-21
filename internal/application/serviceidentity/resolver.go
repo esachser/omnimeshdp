@@ -61,12 +61,14 @@ func (r *Resolver) CertificateForSNI(ctx context.Context, sni string, services [
 
 	var errs []error
 	for _, svc := range ordered {
-		cert, id, err := r.serviceCertificate(ctx, svc)
+		certs, err := r.serviceCertificates(ctx, svc)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", svc.Key(), err))
 			continue
 		}
-		if model.ServiceSNI(id) != sni {
+		cert := certificateFor(sni, certs)
+		if cert == nil {
+			errs = append(errs, fmt.Errorf("%s: its process holds another identity", svc.Key()))
 			continue
 		}
 		r.mu.Lock()
@@ -74,16 +76,30 @@ func (r *Resolver) CertificateForSNI(ctx context.Context, sni string, services [
 		r.mu.Unlock()
 		return cert, svc, nil
 	}
+	if len(errs) == 0 {
+		return nil, model.NodeServiceInfo{}, fmt.Errorf("%w: %s: this node has no services", domain.ErrNoServiceForSNI, sni)
+	}
 	return nil, model.NodeServiceInfo{}, fmt.Errorf("%w: %s: %w", domain.ErrNoServiceForSNI, sni, errors.Join(errs...))
 }
 
-func (r *Resolver) serviceCertificate(ctx context.Context, svc model.NodeServiceInfo) (*tls.Certificate, string, error) {
+// certificateFor returns the certificate whose identity sni names, or nil. A process
+// may hold more than one identity; each of them is really its own, so any may answer.
+func certificateFor(sni string, certs map[string]*tls.Certificate) *tls.Certificate {
+	for id, cert := range certs {
+		if model.ServiceSNI(id) == sni {
+			return cert
+		}
+	}
+	return nil
+}
+
+func (r *Resolver) serviceCertificates(ctx context.Context, svc model.NodeServiceInfo) (map[string]*tls.Certificate, error) {
 	if svc.Port <= 0 || svc.Port > 65535 {
-		return nil, "", fmt.Errorf("no port")
+		return nil, fmt.Errorf("no port")
 	}
 	pid, err := r.finder.ListeningPID(uint16(svc.Port))
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return r.certs.GetCertificateByPID(ctx, pid)
+	return r.certs.GetCertificatesByPID(ctx, pid)
 }
