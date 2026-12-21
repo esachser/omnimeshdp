@@ -101,6 +101,8 @@ func (m *mockCPClient) SendHealthReport(ctx context.Context, report *omnimeshv1.
 	return nil
 }
 
+func (m *mockCPClient) ConfirmConfig(context.Context, error) error { return nil }
+
 func (m *mockCPClient) StreamUpdates(ctx context.Context, onUpdate func(*omnimeshv1.ScopeUpdate)) error {
 	m.mu.Lock()
 	m.streamUpdatesCalls++

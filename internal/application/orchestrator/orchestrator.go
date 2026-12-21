@@ -591,6 +591,17 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	log.Printf("[Step 5/10] ScopeSnapshot processed: %d services, %d routes, %d authz policies, %d namespaces.\n",
 		len(snapshot.Services), len(snapshot.Routes), len(snapshot.AuthzPolicies), len(snapshot.Namespaces))
 
+	// subnetsErr is why the packet filter does not follow the configuration, or nil. It
+	// is tried again with every message until it works. Only the goroutine that receives
+	// the messages uses it.
+	var subnetsErr error
+	syncSubnets := func(source string) {
+		if subnetsErr = o.syncPacketProcessorSubnets(o.router.Subnets()); subnetsErr != nil {
+			log.Printf("Failed to update packet processor subnets from %s: %v\n", source, subnetsErr)
+			subnetsErr = fmt.Errorf("update packet filter subnets: %w", subnetsErr)
+		}
+	}
+
 	o.controlPlaneAgent.SetSnapshotHandler(func(newSnapshot *omnimeshv1.ScopeSnapshot) {
 		log.Printf("Router: applying updated ScopeSnapshot received upon reconnect (%d services, %d routes, %d authz policies, %d namespaces)\n",
 			len(newSnapshot.Services), len(newSnapshot.Routes), len(newSnapshot.AuthzPolicies), len(newSnapshot.Namespaces))
@@ -598,9 +609,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		if o.authzEngine != nil {
 			o.authzEngine.ApplySnapshot(newSnapshot)
 		}
-		if err := o.syncPacketProcessorSubnets(o.router.Subnets()); err != nil {
-			log.Printf("Failed to update packet processor subnets from ScopeSnapshot: %v\n", err)
-		}
+		syncSubnets("ScopeSnapshot")
+		o.controlPlaneAgent.ConfirmConfig(ctx, subnetsErr)
 	})
 
 	// Step 6: Extract namespace subnets from the initial ScopeSnapshot.
@@ -631,6 +641,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return fmt.Errorf("%w: %v", domain.ErrPacketProcessorInitFailed, err)
 	}
 	log.Println("[Step 7/10] Packet filtering configured and traffic capture active.")
+	o.controlPlaneAgent.ConfirmConfig(ctx, nil)
 
 	// Step 8: Read from config and files what services to deploy.
 	log.Println("[Step 8/10] Reading from config and files what services to deploy...")
@@ -690,11 +701,10 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			if o.authzEngine != nil {
 				o.authzEngine.ApplyUpdate(update)
 			}
-			if len(update.Namespaces) > 0 {
-				if err := o.syncPacketProcessorSubnets(o.router.Subnets()); err != nil {
-					log.Printf("Failed to update packet processor subnets from ScopeUpdate: %v\n", err)
-				}
+			if len(update.Namespaces) > 0 || subnetsErr != nil {
+				syncSubnets("ScopeUpdate")
 			}
+			o.controlPlaneAgent.ConfirmConfig(ctx, subnetsErr)
 		})
 		if err != nil && ctx.Err() == nil {
 			streamErrCh <- err

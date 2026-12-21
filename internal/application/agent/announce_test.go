@@ -60,6 +60,8 @@ func (c *recordingClient) SendServiceUpdates(_ context.Context, added, removed [
 	return nil
 }
 
+func (c *recordingClient) ConfirmConfig(context.Context, error) error { return nil }
+
 func (c *recordingClient) StreamUpdates(ctx context.Context, _ func(*omnimeshv1.ScopeUpdate)) error {
 	select {
 	case <-ctx.Done():

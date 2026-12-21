@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	omnimeshv1 "github.com/esachser/omnimeshcontrol/api/gen/omnimesh/v1"
+	"github.com/esachser/omnimeshdp/internal/domain"
 	"github.com/esachser/omnimeshdp/internal/domain/model"
 	"github.com/esachser/omnimeshdp/internal/port/outbound"
 	"google.golang.org/grpc"
@@ -29,6 +30,9 @@ type Client struct {
 	mu                sync.Mutex
 	sendMu            sync.Mutex
 	onSnapshot        func(*omnimeshv1.ScopeSnapshot)
+	// received is the version of the last message of the current stream, or 0 when the
+	// control plane does not number them.
+	received uint64
 }
 
 // NewClient constructs a new control plane gRPC client.
@@ -94,6 +98,7 @@ func (c *Client) Connect(ctx context.Context) error {
 
 	c.conn = conn
 	c.stream = stream
+	c.received = 0
 	log.Println("Bidirectional gRPC stream established with Control Plane.")
 	return nil
 }
@@ -117,6 +122,8 @@ func (c *Client) RegisterAndGetSnapshot(ctx context.Context, reg *model.NodeRegi
 				Labels:   reg.Labels,
 				Services: servicesToProto(reg.Services),
 				Target:   reg.Target,
+
+				ConfirmsConfig: true,
 			},
 		},
 	}
@@ -133,6 +140,9 @@ func (c *Client) RegisterAndGetSnapshot(ctx context.Context, reg *model.NodeRegi
 		resp, err := stream.Recv()
 		if err != nil {
 			return nil, fmt.Errorf("failed to receive initial ScopeSnapshot: %w", err)
+		}
+		if err := c.countMessage(resp.Version); err != nil {
+			return nil, err
 		}
 
 		switch payload := resp.Payload.(type) {
@@ -226,7 +236,51 @@ func (c *Client) SendHealthReport(ctx context.Context, report *omnimeshv1.Health
 	return nil
 }
 
+// countMessage checks that no message is missing before the one with this version.
+func (c *Client) countMessage(version uint64) error {
+	if version == 0 {
+		return nil // the control plane does not number its messages
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if version != c.received+1 {
+		return fmt.Errorf("%w: received version %d after %d", domain.ErrConfigMissed, version, c.received)
+	}
+	c.received = version
+	return nil
+}
+
+// ConfirmConfig tells the control plane that every message received so far is applied,
+// and why the configuration is not fully in effect, if applyErr is set. Call it from
+// the goroutine that applies the messages.
+func (c *Client) ConfirmConfig(_ context.Context, applyErr error) error {
+	c.mu.Lock()
+	stream, version := c.stream, c.received
+	c.mu.Unlock()
+
+	if stream == nil {
+		return fmt.Errorf("stream is not connected")
+	}
+	if version == 0 {
+		return nil
+	}
+	confirmation := &omnimeshv1.ConfigConfirmation{Version: version}
+	if applyErr != nil {
+		confirmation.Error = applyErr.Error()
+	}
+
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if err := stream.Send(&omnimeshv1.AgentStreamRequest{
+		Payload: &omnimeshv1.AgentStreamRequest_ConfigConfirmation{ConfigConfirmation: confirmation},
+	}); err != nil {
+		return fmt.Errorf("failed to confirm configuration version %d: %w", version, err)
+	}
+	return nil
+}
+
 // StreamUpdates continuously consumes incoming ScopeUpdate messages until context completion.
+// It returns domain.ErrConfigMissed when a message is missing.
 func (c *Client) StreamUpdates(ctx context.Context, onUpdate func(*omnimeshv1.ScopeUpdate)) error {
 	c.mu.Lock()
 	stream := c.stream
@@ -248,6 +302,9 @@ func (c *Client) StreamUpdates(ctx context.Context, onUpdate func(*omnimeshv1.Sc
 		}
 		if err != nil {
 			log.Printf("Control Plane stream error: %v\n", err)
+			return err
+		}
+		if err := c.countMessage(resp.Version); err != nil {
 			return err
 		}
 

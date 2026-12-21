@@ -88,6 +88,7 @@ type mockControlPlaneClient struct {
 	updatesCh           chan *omnimeshv1.ScopeUpdate
 	serviceUpdatesCh    chan []model.NodeServiceInfo
 	healthReportCh      chan *omnimeshv1.HealthReport
+	confirmCh           chan error // what every confirmation reports, if set
 }
 
 func (m *mockControlPlaneClient) Connect(ctx context.Context) error {
@@ -153,6 +154,13 @@ func (m *mockControlPlaneClient) SendHealthReport(ctx context.Context, report *o
 	m.mu.Unlock()
 	if ch != nil {
 		ch <- report
+	}
+	return nil
+}
+
+func (m *mockControlPlaneClient) ConfirmConfig(_ context.Context, applyErr error) error {
+	if m.confirmCh != nil {
+		m.confirmCh <- applyErr
 	}
 	return nil
 }

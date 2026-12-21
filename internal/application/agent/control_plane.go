@@ -355,6 +355,16 @@ func (a *ControlPlaneAgent) SendHealthReport(ctx context.Context, report *omnime
 	return a.client.SendHealthReport(ctx, report)
 }
 
+// ConfirmConfig tells the control plane that the configuration received so far is
+// applied, and why it is not fully in effect, if applyErr is set. A confirmation that
+// cannot be sent is only logged: the stream is then lost, and the snapshot of the next
+// one is confirmed again.
+func (a *ControlPlaneAgent) ConfirmConfig(ctx context.Context, applyErr error) {
+	if err := a.client.ConfirmConfig(ctx, applyErr); err != nil {
+		log.Printf("[ControlPlaneAgent] Warning: %v\n", err)
+	}
+}
+
 // StreamUpdates streams updates from the Control Plane (Step 9).
 // If the connection to the Control Plane is lost, the data plane continues
 // operating uninterrupted with its current routing status, and this agent

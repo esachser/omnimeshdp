@@ -55,6 +55,7 @@ func (m *mockAgentClient) SendHealthReport(ctx context.Context, report *omnimesh
 	}
 	return nil
 }
+func (m *mockAgentClient) ConfirmConfig(context.Context, error) error { return nil }
 func (m *mockAgentClient) StreamUpdates(ctx context.Context, onUpdate func(*omnimeshv1.ScopeUpdate)) error {
 	<-ctx.Done()
 	return nil

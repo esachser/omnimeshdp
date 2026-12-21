@@ -26,7 +26,14 @@ type ControlPlaneClient interface {
 	// SendHealthReport sends a service health status report to the control plane.
 	SendHealthReport(ctx context.Context, report *omnimeshv1.HealthReport) error
 
+	// ConfirmConfig tells the control plane that every message received so far is
+	// applied. applyErr says why the configuration is not fully in effect, or is nil.
+	// It does nothing when the control plane expects no confirmation.
+	ConfirmConfig(ctx context.Context, applyErr error) error
+
 	// StreamUpdates continuously consumes incoming ScopeUpdate messages until context completion.
+	// It returns domain.ErrConfigMissed when a message is missing. The caller must then
+	// connect again to get a new ScopeSnapshot.
 	StreamUpdates(ctx context.Context, onUpdate func(*omnimeshv1.ScopeUpdate)) error
 
 	// Run executes registration and streaming as a single combined workflow.
