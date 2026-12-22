@@ -273,12 +273,11 @@ func TestHBONEServer_RefusesForeignRenewals(t *testing.T) {
 	}
 }
 
-// A receiving agent of an earlier version answers 405 and never closes the connection.
-// The caller asks once and the tunnel goes on.
-func TestHBONEClient_ReceiverWithoutRenewals(t *testing.T) {
-	t.Parallel()
-	meshCA := newTestCA(t, "mesh CA")
-	var asked atomic.Int32
+// oldAgent starts a receiving agent of an earlier version, which answers 405 to a renewal
+// and never closes a connection. It is an echo server that counts the renewals.
+func oldAgent(t *testing.T, certificate func() *tls.Certificate) (addr string, asked *atomic.Int32) {
+	t.Helper()
+	asked = new(atomic.Int32)
 	old := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			asked.Add(1)
@@ -299,15 +298,25 @@ func TestHBONEClient_ReceiverWithoutRenewals(t *testing.T) {
 	}))
 	old.EnableHTTP2 = true
 	old.TLS = &tls.Config{
-		Certificates: []tls.Certificate{meshCA.issue(t, certSpec{uris: []string{nodeID}})},
-		ClientAuth:   tls.RequireAnyClientCert,
-		NextProtos:   []string{"h2"},
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return certificate(), nil },
+		ClientAuth:     tls.RequireAnyClientCert,
+		NextProtos:     []string{"h2"},
 	}
 	old.StartTLS()
-	defer old.Close()
+	t.Cleanup(old.Close)
+	return old.Listener.Addr().String(), asked
+}
+
+// The caller asks an agent of an earlier version once. The tunnel goes on for as long as
+// the certificate of that agent is valid.
+func TestHBONEClient_ReceiverWithoutRenewals(t *testing.T) {
+	t.Parallel()
+	meshCA := newTestCA(t, "mesh CA")
+	certificate := meshCA.issue(t, certSpec{uris: []string{nodeID}})
+	addr, asked := oldAgent(t, func() *tls.Certificate { return &certificate })
 
 	config, expires := shortLived(t, meshCA, ordersID, 3*time.Second)
-	tunnel, err := openAs(hbone.NewClient(), old.Listener.Addr().String(), config, func(context.Context) (*tls.Config, error) {
+	tunnel, err := openAs(hbone.NewClient(), addr, config, func(context.Context) (*tls.Config, error) {
 		next, _ := shortLived(t, meshCA, ordersID, time.Hour)
 		return next, nil
 	})

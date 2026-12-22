@@ -89,18 +89,7 @@ func (c *tlsClientCache) get(host, serverID string, config *tls.Config) (*http.C
 
 	entry, ok := c.entries[key]
 	if !ok {
-		own := config.Clone()
-		if certificate != nil {
-			// Present exactly the certificate in the key, also on a later reconnection.
-			own.Certificates = nil
-			own.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-				return certificate, nil
-			}
-		}
-		if serverID != "" {
-			requireServerID(own, serverID)
-		}
-		entry = &tlsClientEntry{client: c.newClient(host, own)}
+		entry = &tlsClientEntry{client: c.newClient(host, connectionConfig(config, certificate, serverID))}
 		c.entries[key] = entry
 	}
 	entry.lastUsed = now
@@ -119,6 +108,22 @@ func (c *tlsClientCache) sweepLocked(now time.Time) {
 			entry.client.CloseIdleConnections()
 		}
 	}
+}
+
+// connectionConfig returns a copy of config that presents exactly certificate, also on a
+// later reconnection, and accepts only a server with the identity serverID.
+func connectionConfig(config *tls.Config, certificate *tls.Certificate, serverID string) *tls.Config {
+	own := config.Clone()
+	if certificate != nil {
+		own.Certificates = nil
+		own.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return certificate, nil
+		}
+	}
+	if serverID != "" {
+		requireServerID(own, serverID)
+	}
+	return own
 }
 
 // clientCertificate returns the certificate that config presents to a server, or nil

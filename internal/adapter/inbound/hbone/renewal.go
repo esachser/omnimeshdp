@@ -20,12 +20,13 @@ import (
 	"github.com/esachser/omnimeshdp/internal/domain/model"
 )
 
-// A TLS connection verifies the certificates only when it opens. So the receiving agent
-// closes a connection when the certificate of the caller expires. To keep the tunnels of a
-// healthy caller open, the calling agent renews the connection first: over another
-// connection, opened with the caller's new certificate, it sends a secret that only the
-// two ends of the old connection know. The new handshake proves the identity, and the
-// secret proves that the old connection belongs to the same caller.
+// A TLS connection verifies the certificates only when it opens. So each agent closes a
+// connection when the certificate of the other side expires. To keep the tunnels between
+// healthy services open, the calling agent renews the connection first: it opens another
+// connection, where both sides show their present certificates, and sends a secret over it
+// that only the two ends of the old connection know. The new handshake proves the
+// identities. The secret proves to the receiving agent that the old connection belongs to
+// the same caller, and its answer proves the same to the calling agent.
 
 const (
 	// renewalPath is where the receiving agent accepts renewals.
@@ -70,86 +71,50 @@ func certificateIdentity(cert *x509.Certificate) string {
 	return ""
 }
 
-// callerConn is a connection from another agent. It is closed when the certificate of the
-// caller expires, unless the caller renews it.
-type callerConn struct {
+// peerConn is a connection with another agent. It is closed when the certificate of the
+// other side expires, unless it is renewed.
+type peerConn struct {
 	conn net.Conn
 	once sync.Once
 
 	mu       sync.Mutex
 	identity string
 	secret   string
-	expires  time.Time // zero when the caller showed no certificate
+	expires  time.Time // zero when the other side showed no certificate
 	timer    *time.Timer
 	closed   bool
 }
 
-type callerConnKey struct{}
-
-// trackConn puts the connection into the context of its requests.
-func (s *Server) trackConn(ctx context.Context, conn net.Conn) context.Context {
-	caller := &callerConn{conn: conn}
-	s.callerConns.Store(conn, caller)
-	return context.WithValue(ctx, callerConnKey{}, caller)
+// watch closes the connection when the certificate that the other side showed expires.
+func (c *peerConn) watch(leaf *x509.Certificate, secret string) (open bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.identity, c.expires, c.secret = certificateIdentity(leaf), leaf.NotAfter, secret
+	c.timer = time.AfterFunc(untilExpiryCheck(c.expires), c.closeIfExpired)
+	return true
 }
 
-// forgetConn ends the tracking of a closed connection.
-func (s *Server) forgetConn(conn net.Conn) {
-	value, ok := s.callerConns.LoadAndDelete(conn)
-	if !ok {
-		return
+// forget ends the watch of a connection that closed. It returns the secret.
+func (c *peerConn) forget() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	if c.timer != nil {
+		c.timer.Stop()
 	}
-	caller := value.(*callerConn)
-	caller.mu.Lock()
-	defer caller.mu.Unlock()
-	caller.closed = true
-	if caller.timer != nil {
-		caller.timer.Stop()
-	}
-	if caller.secret != "" {
-		s.renewable.Delete(caller.secret)
-	}
-}
-
-// callerValid reports whether the certificate of the caller is still valid, or was
-// renewed. The first request of a connection starts to watch it.
-func (s *Server) callerValid(r *http.Request) bool {
-	caller, ok := r.Context().Value(callerConnKey{}).(*callerConn)
-	if !ok || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		return true // there is no certificate that could expire
-	}
-	caller.once.Do(func() { s.watchCaller(caller, r.TLS) })
-	caller.mu.Lock()
-	defer caller.mu.Unlock()
-	return !caller.closed && time.Now().Before(caller.expires)
-}
-
-func (s *Server) watchCaller(caller *callerConn, state *tls.ConnectionState) {
-	secret, err := renewalSecret(state)
-	if err != nil {
-		log.Printf("Proxy HBONE server cannot renew the connection from %s, it ends with the certificate of the caller: %v\n", caller.conn.RemoteAddr(), err)
-	}
-	caller.mu.Lock()
-	defer caller.mu.Unlock()
-	if caller.closed {
-		return
-	}
-	caller.identity = certificateIdentity(state.PeerCertificates[0])
-	caller.expires = state.PeerCertificates[0].NotAfter
-	if err == nil {
-		caller.secret = secret
-		s.renewable.Store(secret, caller)
-	}
-	caller.timer = time.AfterFunc(untilExpiryCheck(caller.expires), caller.closeIfExpired)
+	return c.secret
 }
 
 func untilExpiryCheck(expires time.Time) time.Duration {
 	return max(0, min(time.Until(expires), expiryCheckInterval))
 }
 
-func (c *callerConn) closeIfExpired() {
+func (c *peerConn) closeIfExpired() {
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.timer == nil {
 		c.mu.Unlock()
 		return
 	}
@@ -161,13 +126,13 @@ func (c *callerConn) closeIfExpired() {
 	c.closed = true
 	identity, expires := c.identity, c.expires
 	c.mu.Unlock()
-	log.Printf("Proxy HBONE server closes the connection from %s: the certificate of %s expired at %s and was not renewed\n",
+	log.Printf("Closing the HBONE connection with %s: the certificate of %s expired at %s and was not renewed\n",
 		c.conn.RemoteAddr(), identity, expires.UTC().Format(time.RFC3339))
 	_ = c.conn.Close()
 }
 
 // renew keeps the connection open until expires, if it is still open and belongs to identity.
-func (c *callerConn) renew(identity string, expires time.Time) bool {
+func (c *peerConn) renew(identity string, expires time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || identity == "" || identity != c.identity || !time.Now().Before(c.expires) {
@@ -177,6 +142,52 @@ func (c *callerConn) renew(identity string, expires time.Time) bool {
 		c.expires = expires
 	}
 	return true
+}
+
+type callerConnKey struct{}
+
+// trackConn puts the connection into the context of its requests.
+func (s *Server) trackConn(ctx context.Context, conn net.Conn) context.Context {
+	caller := &peerConn{conn: conn}
+	s.callerConns.Store(conn, caller)
+	return context.WithValue(ctx, callerConnKey{}, caller)
+}
+
+// forgetConn ends the tracking of a closed connection.
+func (s *Server) forgetConn(conn net.Conn) {
+	value, ok := s.callerConns.LoadAndDelete(conn)
+	if !ok {
+		return
+	}
+	if secret := value.(*peerConn).forget(); secret != "" {
+		s.renewable.Delete(secret)
+	}
+}
+
+// callerValid reports whether the certificate of the caller is still valid, or was
+// renewed. The first request of a connection starts to watch it.
+func (s *Server) callerValid(r *http.Request) bool {
+	caller, ok := r.Context().Value(callerConnKey{}).(*peerConn)
+	if !ok || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return true // there is no certificate that could expire
+	}
+	caller.once.Do(func() { s.watchCaller(caller, r.TLS) })
+	caller.mu.Lock()
+	defer caller.mu.Unlock()
+	return !caller.closed && time.Now().Before(caller.expires)
+}
+
+func (s *Server) watchCaller(caller *peerConn, state *tls.ConnectionState) {
+	secret, err := renewalSecret(state)
+	if err != nil {
+		log.Printf("Proxy HBONE server cannot renew the connection from %s, it ends with the certificate of the caller: %v\n", caller.conn.RemoteAddr(), err)
+	}
+	if secret != "" {
+		s.renewable.Store(secret, caller)
+	}
+	if !caller.watch(state.PeerCertificates[0], secret) && secret != "" {
+		s.renewable.Delete(secret) // closed in the meantime
+	}
 }
 
 // serveRenewal renews the connection whose secret the request carries. The request must
@@ -190,7 +201,7 @@ func (s *Server) serveRenewal(w http.ResponseWriter, r *http.Request) {
 	leaf := r.TLS.PeerCertificates[0]
 	identity := certificateIdentity(leaf)
 	value, ok := s.renewable.Load(r.Header.Get(headerRenewalSecret))
-	if !ok || !time.Now().Before(leaf.NotAfter) || !value.(*callerConn).renew(identity, leaf.NotAfter) {
+	if !ok || !time.Now().Before(leaf.NotAfter) || !value.(*peerConn).renew(identity, leaf.NotAfter) {
 		log.Printf("Proxy HBONE server refused to renew a connection for %s from %s\n", identity, r.RemoteAddr)
 		// The same answer for every reason, so that it tells nothing about a secret.
 		http.Error(w, "No such connection of this caller", http.StatusNotFound)
@@ -199,13 +210,51 @@ func (s *Server) serveRenewal(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// closeNotifier calls onClose when the connection is closed.
+type closeNotifier struct {
+	net.Conn
+	onClose func()
+}
+
+func (c *closeNotifier) Close() error {
+	c.onClose()
+	return c.Conn.Close()
+}
+
+// destination returns what watches the connection to another agent, or nil.
+func (c *Client) destination(conn *tls.Conn) *peerConn {
+	if value, ok := c.destinations.Load(conn); ok {
+		return value.(*peerConn)
+	}
+	return nil
+}
+
+// watchDestination closes conn when the certificate of the destination expires.
+func (c *Client) watchDestination(conn *tls.Conn) {
+	state := conn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return
+	}
+	destination := &peerConn{conn: conn}
+	c.destinations.Store(conn, destination)
+	destination.watch(state.PeerCertificates[0], "")
+}
+
+// forgetDestination is called when conn closes.
+func (c *Client) forgetDestination(conn *tls.Conn) {
+	if value, ok := c.destinations.LoadAndDelete(conn); ok {
+		value.(*peerConn).forget()
+	}
+}
+
 // CurrentTLSConfig returns the TLS configuration with the present certificate of a caller.
 type CurrentTLSConfig func(ctx context.Context) (*tls.Config, error)
 
 // connRenewer renews the connections to other agents that have open tunnels.
 type connRenewer struct {
-	// renew sends the secret of a connection over one opened with config.
-	renew func(ctx context.Context, host, serverID, secret string, config *tls.Config) error
+	// renew sends the secret of a connection over a new one opened with config. It returns
+	// the certificate that the destination shows there.
+	renew func(ctx context.Context, host, serverID, secret string, config *tls.Config) (*x509.Certificate, error)
 
 	mu    sync.Mutex
 	conns map[*tls.Conn]*renewedConn
@@ -215,19 +264,45 @@ type connRenewer struct {
 // tunnel and stopped by the last one.
 type renewedConn struct {
 	host, serverID string
+	secret         string
+	destination    *peerConn
 	stop           context.CancelFunc
 	// tunnels has the certificate source of each tunnel. Tunnels of several processes
 	// of one service share a connection, and a process may end before the others.
 	tunnels map[*Tunnel]CurrentTLSConfig
 }
 
+// connCertificates are the certificates that keep a connection open.
+type connCertificates struct {
+	own, destination *x509.Certificate
+}
+
+func (c connCertificates) renewalTime() time.Time {
+	own, destination := renewalTime(c.own), renewalTime(c.destination)
+	if destination.Before(own) {
+		return destination
+	}
+	return own
+}
+
+// expires returns when the first of them ends.
+func (c connCertificates) expires() time.Time {
+	if c.destination.NotAfter.Before(c.own.NotAfter) {
+		return c.destination.NotAfter
+	}
+	return c.own.NotAfter
+}
+
 // add renews conn for as long as tunnel is open. certificate is what conn was opened with.
-func (c *connRenewer) add(conn *tls.Conn, tunnel *Tunnel, host, serverID string, certificate *tls.Certificate, current CurrentTLSConfig) error {
+func (c *connRenewer) add(conn *tls.Conn, destination *peerConn, tunnel *Tunnel, host, serverID string, certificate *tls.Certificate, current CurrentTLSConfig) error {
 	leaf, err := leafCertificate(certificate)
 	if err != nil {
 		return err
 	}
 	state := conn.ConnectionState()
+	if destination == nil || len(state.PeerCertificates) == 0 {
+		return errors.New("the destination showed no certificate")
+	}
 	secret, err := renewalSecret(&state)
 	if err != nil {
 		return err
@@ -237,9 +312,12 @@ func (c *connRenewer) add(conn *tls.Conn, tunnel *Tunnel, host, serverID string,
 	renewed, ok := c.conns[conn]
 	if !ok {
 		ctx, cancel := context.WithCancel(context.Background())
-		renewed = &renewedConn{host: host, serverID: serverID, stop: cancel, tunnels: make(map[*Tunnel]CurrentTLSConfig)}
+		renewed = &renewedConn{
+			host: host, serverID: serverID, secret: secret, destination: destination,
+			stop: cancel, tunnels: make(map[*Tunnel]CurrentTLSConfig),
+		}
 		c.conns[conn] = renewed
-		go c.run(ctx, renewed, secret, leaf)
+		go c.run(ctx, renewed, connCertificates{own: leaf, destination: state.PeerCertificates[0]})
 	}
 	renewed.tunnels[tunnel] = current
 	return nil
@@ -260,21 +338,21 @@ func (c *connRenewer) remove(conn *tls.Conn, tunnel *Tunnel) {
 	}
 }
 
-// run renews the connection each time its certificate gets close to its end.
-func (c *connRenewer) run(ctx context.Context, conn *renewedConn, secret string, leaf *x509.Certificate) {
+// run renews the connection each time one of its certificates gets close to its end.
+func (c *connRenewer) run(ctx context.Context, conn *renewedConn, certificates connCertificates) {
 	for {
-		wait := time.Until(renewalTime(leaf))
+		wait := time.Until(certificates.renewalTime())
 		for failed := false; ; failed = true {
 			if !sleep(ctx, wait) {
 				return
 			}
-			if !time.Now().Before(leaf.NotAfter) {
-				log.Printf("HBONE connection to %s was not renewed before its certificate expired; the receiving agent closes it\n", conn.host)
+			if !time.Now().Before(certificates.expires()) {
+				log.Printf("HBONE connection to %s was not renewed before a certificate expired, so it is closed\n", conn.host)
 				return
 			}
-			next, err := c.renewOnce(ctx, conn, secret, leaf)
+			next, err := c.renewOnce(ctx, conn, certificates)
 			if err == nil {
-				leaf = next
+				certificates = next
 				break
 			}
 			if ctx.Err() != nil {
@@ -284,10 +362,10 @@ func (c *connRenewer) run(ctx context.Context, conn *renewedConn, secret string,
 				log.Printf("HBONE connection to %s: %v\n", conn.host, err)
 				return
 			}
-			remaining := time.Until(leaf.NotAfter)
+			remaining := time.Until(certificates.expires())
 			wait = min(max(remaining/10, minRenewalRetry), maxRenewalRetry)
 			if !failed {
-				log.Printf("Could not renew the HBONE connection to %s yet, trying again until its certificate expires in %v: %v\n",
+				log.Printf("Could not renew the HBONE connection to %s yet, trying again until a certificate expires in %v: %v\n",
 					conn.host, remaining.Round(time.Second), err)
 			}
 		}
@@ -314,10 +392,11 @@ func sleep(ctx context.Context, wait time.Duration) bool {
 }
 
 // renewOnce asks the certificate sources of the open tunnels until one of them allows to
-// renew the connection. It returns the new certificate.
-func (c *connRenewer) renewOnce(ctx context.Context, conn *renewedConn, secret string, old *x509.Certificate) (*x509.Certificate, error) {
+// renew the connection. It returns the certificates that keep the connection open now.
+func (c *connRenewer) renewOnce(ctx context.Context, conn *renewedConn, old connCertificates) (connCertificates, error) {
 	ctx, cancel := context.WithTimeout(ctx, renewalTimeout)
 	defer cancel()
+	destinationDue := !time.Now().Before(model.RenewCertificateAt(old.destination.NotBefore, old.destination.NotAfter))
 	c.mu.Lock()
 	sources := make([]CurrentTLSConfig, 0, len(conn.tunnels))
 	for _, current := range conn.tunnels {
@@ -339,16 +418,29 @@ func (c *connRenewer) renewOnce(ctx context.Context, conn *renewedConn, secret s
 		if leaf, err = leafCertificate(certificate); err != nil {
 			continue
 		}
-		if !leaf.NotAfter.After(old.NotAfter) {
+		next := old
+		if leaf.NotAfter.After(old.own.NotAfter) {
+			next.own = leaf
+		} else if !destinationDue {
 			err = errors.New("there is no new certificate yet")
 			continue
 		}
-		if err = c.renew(ctx, conn.host, conn.serverID, secret, config); err != nil {
-			return nil, err
+		destination, err := c.renew(ctx, conn.host, conn.serverID, conn.secret, config)
+		if err != nil {
+			return old, err
 		}
-		return leaf, nil
+		if !conn.destination.renew(certificateIdentity(destination), destination.NotAfter) {
+			return old, fmt.Errorf("%w: it is closed or belongs to another service", errNotRenewable)
+		}
+		if destination.NotAfter.After(old.destination.NotAfter) {
+			next.destination = destination
+		}
+		if next == old {
+			return old, errors.New("the destination has no new certificate yet")
+		}
+		return next, nil
 	}
-	return nil, err
+	return old, err
 }
 
 func leafCertificate(certificate *tls.Certificate) (*x509.Certificate, error) {
@@ -361,30 +453,36 @@ func leafCertificate(certificate *tls.Certificate) (*x509.Certificate, error) {
 	return x509.ParseCertificate(certificate.Certificate[0])
 }
 
-// sendRenewal opens or reuses a connection with the certificate in config and sends the
-// secret of the connection to renew over it.
-func (c *Client) sendRenewal(ctx context.Context, host, serverID, secret string, config *tls.Config) error {
-	client, url, err := c.getClient(host, serverID, config)
+// sendRenewal sends the secret of the connection to renew over a new connection that is
+// used only for this, because only a new handshake shows that the destination still has a
+// valid certificate. It returns that certificate.
+func (c *Client) sendRenewal(ctx context.Context, host, serverID, secret string, config *tls.Config) (*x509.Certificate, error) {
+	certificate, err := clientCertificate(config)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+renewalPath, nil)
+	client := c.newTLSClient(host, connectionConfig(config, certificate, serverID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+host+renewalPath, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	req.Close = true // close the connection after the answer
 	req.Header.Set(headerRenewalSecret, secret)
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
 	_ = resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusNoContent:
-		return nil
+		if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
+			return nil, errors.New("the destination showed no certificate")
+		}
+		return resp.TLS.PeerCertificates[0], nil
 	case http.StatusNotFound, http.StatusMethodNotAllowed: // agents without renewals answer 405
-		return fmt.Errorf("%w (HTTP %d)", errNotRenewable, resp.StatusCode)
+		return nil, fmt.Errorf("%w (HTTP %d)", errNotRenewable, resp.StatusCode)
 	default:
-		return fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 }
