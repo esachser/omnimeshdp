@@ -199,6 +199,7 @@ func (s *ClientSideService) handleConnection(ctx context.Context, localConn net.
 
 	var identity string
 	var clientTLS *tls.Config
+	var currentTLS hbone.CurrentTLSConfig
 
 	if processor == nil {
 		log.Printf("No packet processor configured for caller %s; closing connection\n", peerAddr)
@@ -226,6 +227,7 @@ func (s *ClientSideService) handleConnection(ctx context.Context, localConn net.
 		}
 		clientTLS = tlsCfg
 		identity = spiffeID
+		currentTLS = currentTLSConfig(svidProv, pktInfo.PID, spiffeID)
 	} else {
 		identity, _ = processor.GetIdentityByPID(pktInfo.PID)
 	}
@@ -235,7 +237,22 @@ func (s *ClientSideService) handleConnection(ctx context.Context, localConn net.
 		return
 	}
 
-	_ = s.tunnelWithRetries(ctx, localConn, router, pktInfo.IP, pktInfo.Port, fallbackHost, nodeID, identity, clientTLS, defaultRetry, httpBridge, telemetry)
+	_ = s.tunnelWithRetries(ctx, localConn, router, pktInfo.IP, pktInfo.Port, fallbackHost, nodeID, identity, clientTLS, currentTLS, defaultRetry, httpBridge, telemetry)
+}
+
+// currentTLSConfig returns the source of the present certificate of the process pid. It
+// fails once that process id belongs to a process with another identity.
+func currentTLSConfig(provider outbound.WorkloadSVIDProvider, pid uint64, identity string) hbone.CurrentTLSConfig {
+	return func(ctx context.Context) (*tls.Config, error) {
+		config, id, err := provider.GetClientTLSConfigByPID(ctx, pid)
+		if err != nil {
+			return nil, err
+		}
+		if id != identity {
+			return nil, fmt.Errorf("%w: process %d is now %s, not %s", domain.ErrSVIDNotFound, pid, id, identity)
+		}
+		return config, nil
+	}
 }
 
 func (s *ClientSideService) singleTunnel(
@@ -310,6 +327,7 @@ func (s *ClientSideService) tunnelWithRetries(
 	sourceNodeID string,
 	identity string,
 	clientTLS *tls.Config,
+	currentTLS hbone.CurrentTLSConfig,
 	defaultRetry model.RetryConfig,
 	httpBridge inbound.HTTPStreamBridge,
 	telemetry outbound.TelemetryProvider,
@@ -454,6 +472,8 @@ func (s *ClientSideService) tunnelWithRetries(
 			Identity:       identity,
 			TLSConfig:      clientTLS,
 			ServerID:       resolved.SPIFFEID,
+
+			CurrentTLSConfig: currentTLS,
 		})
 		if err == nil {
 			defer release()

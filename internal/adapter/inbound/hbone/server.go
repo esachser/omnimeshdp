@@ -46,6 +46,11 @@ type Server struct {
 	// sniServices maps a server name to the "namespace/name" of the local service
 	// that answered it, so a tunnel can only reach the service it verified.
 	sniServices sync.Map
+
+	// callerConns has the open connections, renewable those that can be renewed by
+	// their secret. See renewal.go.
+	callerConns sync.Map // net.Conn -> *callerConn
+	renewable   sync.Map // string -> *callerConn
 }
 
 // NewServer creates a new HBONE server listening on the specified address.
@@ -68,6 +73,7 @@ func NewServer(addr string, tlsConfig ...*tls.Config) *Server {
 		Protocols:   serverProtocols(s.tlsConfig != nil),
 		TLSConfig:   s.tlsConfig,
 		ConnState:   s.onConnState,
+		ConnContext: s.trackConn,
 	}
 
 	return s
@@ -112,6 +118,7 @@ func (s *Server) onConnState(conn net.Conn, state http.ConnState) {
 			)
 		}
 	case http.StateClosed, http.StateHijacked:
+		s.forgetConn(conn)
 		pendingKey := conn
 		if tc, ok := conn.(*tls.Conn); ok {
 			pendingKey = tc.NetConn()
@@ -477,6 +484,15 @@ func (s *Server) wrapTLSConfigForMetrics(base *tls.Config) *tls.Config {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	metrics, tracer := s.telemetryRecorders()
 	connStart := time.Now()
+
+	if !s.callerValid(r) {
+		http.Error(w, "The certificate of the caller expired", http.StatusUnauthorized)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == renewalPath {
+		s.serveRenewal(w, r)
+		return
+	}
 
 	if r.Method != http.MethodConnect {
 		if metrics != nil {

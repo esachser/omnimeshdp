@@ -412,16 +412,24 @@ func startEchoServer(t *testing.T) (string, int, func()) {
 	return ln.Addr().String(), tcpAddr.Port, func() { _ = ln.Close() }
 }
 
+// reserveClosedPort returns a port that refuses connections. The port stays in use by an
+// outgoing connection until the test ends, so the system does not give it to a server that
+// the test starts later.
 func reserveClosedPort(t *testing.T) (string, int) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("failed to reserve port: %v", err)
 	}
-	tcpAddr := ln.Addr().(*net.TCPAddr)
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr, tcpAddr.Port
+	t.Cleanup(func() { _ = ln.Close() })
+	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}}
+	conn, err := dialer.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("failed to reserve port: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	tcpAddr := conn.LocalAddr().(*net.TCPAddr)
+	return tcpAddr.String(), tcpAddr.Port
 }
 
 func startCountedHTTP2Server(t *testing.T, ctx context.Context, handler http.Handler) (string, *atomic.Int32) {

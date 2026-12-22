@@ -15,6 +15,7 @@ import (
 
 	"github.com/esachser/omnimeshdp/internal/adapter/outbound/procinfo"
 	"github.com/esachser/omnimeshdp/internal/domain"
+	"github.com/esachser/omnimeshdp/internal/domain/model"
 	"github.com/esachser/omnimeshdp/internal/port/outbound"
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -34,8 +35,12 @@ var (
 )
 
 const (
-	// cacheExpiryMargin is how long before its end a certificate is renewed.
+	// cacheExpiryMargin is how long before its end a certificate is not used any more
+	// without asking SPIRE again.
 	cacheExpiryMargin = 30 * time.Second
+	// svidRecheckInterval limits how often SPIRE is asked for a new certificate while it
+	// still returns one that should be replaced.
+	svidRecheckInterval = 10 * time.Second
 	// svidCacheSweepInterval limits how often old cache entries are looked for.
 	svidCacheSweepInterval = time.Minute
 )
@@ -45,7 +50,7 @@ const (
 type cachedSVIDs struct {
 	startTime uint64
 	svids     []*x509svid.SVID
-	expiresAt time.Time // of the first certificate to expire
+	expiresAt time.Time // when SPIRE is asked again
 }
 
 // DelegatedWorkloadProvider retrieves workload SVIDs and mTLS configs from the SPIRE Agent Delegated Identity API.
@@ -288,7 +293,18 @@ func (p *DelegatedWorkloadProvider) svidsByPID(ctx context.Context, pid uint64) 
 	}
 	recordSVIDMetrics(ctx, metrics, svids, previous)
 
+	// A certificate is replaced well before its end, so that open connections can be
+	// renewed in time (hbone/renewal.go).
 	cacheExpiry := expiresAt.Add(-cacheExpiryMargin)
+	for _, svid := range svids {
+		renewAt := model.RenewCertificateAt(svid.Certificates[0].NotBefore, svid.Certificates[0].NotAfter)
+		if recheck := now.Add(svidRecheckInterval); renewAt.Before(recheck) {
+			renewAt = recheck
+		}
+		if renewAt.Before(cacheExpiry) {
+			cacheExpiry = renewAt
+		}
+	}
 	if startErr == nil && cacheExpiry.After(now) {
 		p.cacheMu.Lock()
 		p.cache[pid] = &cachedSVIDs{startTime: startTime, svids: svids, expiresAt: cacheExpiry}

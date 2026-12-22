@@ -268,3 +268,27 @@ func TestDelegatedWorkloadProvider_ProcessWithSeveralIdentities(t *testing.T) {
 		})
 	}
 }
+
+// A certificate is replaced in the last quarter of its life, so that open connections can
+// be renewed. When SPIRE has no new one yet, it is not asked for each connection.
+func TestDelegatedWorkloadProvider_ReplacesCertificateEarly(t *testing.T) {
+	provider, spire := newTestProvider(t, fakeProcesses{7: {start: 100, id: ordersID}})
+	start := time.Now()
+	now := start
+	provider.now = func() time.Time { return now }
+	spire.lifetime = 3 * time.Hour // of 4 hours in total, because it began an hour ago
+	wantCalls := func(at time.Duration, want int) {
+		t.Helper()
+		now = start.Add(at)
+		wantIdentity(t, provider, 7, ordersID)
+		if spire.calls != want {
+			t.Errorf("after %v: SPIRE was asked %d times, want %d", at, spire.calls, want)
+		}
+	}
+	wantCalls(0, 1)
+	wantCalls(2*time.Hour-time.Minute, 1)
+	spire.lifetime = 3*time.Hour - 2*time.Minute // SPIRE still has an old one
+	wantCalls(2*time.Hour+time.Second, 2)
+	wantCalls(2*time.Hour+svidRecheckInterval/2, 2)
+	wantCalls(2*time.Hour+2*svidRecheckInterval, 3)
+}
