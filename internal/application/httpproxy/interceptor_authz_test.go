@@ -23,6 +23,10 @@ type stubAuthorizer struct {
 	allowL7 bool
 }
 
+func (a *stubAuthorizer) RecheckConnection(ctx context.Context, req model.AuthzRequest, _ model.AuthzDecision) model.AuthzDecision {
+	return a.AuthorizeConnection(ctx, req)
+}
+
 func (s *stubAuthorizer) AuthorizeConnection(_ context.Context, _ model.AuthzRequest) model.AuthzDecision {
 	return model.AuthzDecision{Allowed: s.allowL4}
 }

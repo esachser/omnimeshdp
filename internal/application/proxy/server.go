@@ -78,6 +78,12 @@ func (s *ServerSideService) SetAuthorizer(authorizer inbound.Authorizer) {
 	s.server.SetAuthorizer(authorizer)
 }
 
+// PoliciesChanged makes the server check its open connections again, and close those that
+// the authorizer no longer allows.
+func (s *ServerSideService) PoliciesChanged() {
+	s.server.PoliciesChanged()
+}
+
 // SetTelemetry configures the TelemetryProvider used for inbound HBONE metrics and tracing.
 func (s *ServerSideService) SetTelemetry(tp outbound.TelemetryProvider) {
 	s.server.SetTelemetry(tp)

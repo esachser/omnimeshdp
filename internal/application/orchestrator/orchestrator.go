@@ -660,6 +660,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		o.router.ApplySnapshot(newSnapshot)
 		if o.authzEngine != nil {
 			o.authzEngine.ApplySnapshot(newSnapshot)
+			o.serverSideService.PoliciesChanged()
 		}
 		syncSubnets("ScopeSnapshot")
 		applied(subnetsErr)
@@ -763,6 +764,9 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			o.router.ApplyUpdate(update)
 			if o.authzEngine != nil {
 				o.authzEngine.ApplyUpdate(update)
+				if affectsAuthorization(update) {
+					o.serverSideService.PoliciesChanged()
+				}
 			}
 			if len(update.Namespaces) > 0 || subnetsErr != nil {
 				syncSubnets("ScopeUpdate")
@@ -792,6 +796,12 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	// Step 10: Clean up and exit.
 	log.Println("[Step 10/10] Cleaning up and exiting...")
 	return nil
+}
+
+// affectsAuthorization reports whether update can change what the policies allow. Routes
+// carry the labels of the calling services.
+func affectsAuthorization(update *omnimeshv1.ScopeUpdate) bool {
+	return len(update.AuthzPolicies)+len(update.Namespaces)+len(update.Services)+len(update.Routes) > 0
 }
 
 // configSaver returns what saves the configuration for the next start, or nil when that

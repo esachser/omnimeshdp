@@ -298,6 +298,15 @@ If `meta.AuthzRequiresL7 == true`, the bridge **MUST NEVER** take raw L4 passthr
 
 For persistent HTTP/1.1 keep-alive connections and multiplexed HTTP/2 / gRPC streams, `AuthzInterceptor.OnRequest` queries `authorizer.AuthorizeHTTP` on **every individual HTTP request or HTTP/2 stream**. When `ScopeUpdate` adds an emergency `DENY` policy or removes an `ALLOW` policy, subsequent requests on already-open connections are immediately denied with `403 Forbidden` or gRPC `PERMISSION_DENIED`.
 
+The connection itself is also checked again, like in Istio (ztunnel) and Linkerd. This is what ends raw TCP connections (E04-12):
+
+- **When**: 1 second after a change of policies, namespaces, services or routes, so that changes that belong together count as one, and once a minute, because policies can have a start and an end time.
+- **What**: `hbone.Server` asks `Authorizer.RecheckConnection` for each open tunnel, with the request that opened it. It closes the tunnel when the answer is no. It also closes a raw TCP tunnel when the policies now need to see HTTP requests, which is not possible there. HTTP connections stay in that case, because their requests are checked one by one.
+- **How**: the HTTP/2 stream of the tunnel is reset, so the caller does not take the end for a complete transfer. The connection to the service is closed. Other tunnels on the same connection stay.
+- **Dry run**: policies in dry run never close a tunnel. The outcome is logged once when it changes.
+- **Labels of the caller**: when the calling instance has no route any more, for example because its node shuts down, its last known labels count. Otherwise an `ALLOW` policy with source labels would cut its last connections.
+- **Limit**: a gRPC stream or HTTP request that is already running is not stopped by a rule for requests, only by a policy for the connection.
+
 ### 6.4 Protocol-Aware Deny Responses & Outbound Fail-Fast
 
 | Target Protocol | Inbound Rejection (`hbone.Server` / `httpproxy.Bridge`) | Outbound Client Experience (`ClientSideService` + `RespondForbidden`) |
@@ -343,6 +352,7 @@ For persistent HTTP/1.1 keep-alive connections and multiplexed HTTP/2 / gRPC str
 type Authorizer interface {
     AuthorizeConnection(ctx context.Context, req model.AuthzRequest) model.AuthzDecision
     AuthorizeHTTP(ctx context.Context, req model.AuthzRequest) model.AuthzDecision
+    RecheckConnection(ctx context.Context, req model.AuthzRequest, previous model.AuthzDecision) model.AuthzDecision
 }
 
 type AuthzPolicyUpdater interface {
@@ -393,7 +403,8 @@ An optional `inbound.AuthzDecisionObserver` hook (configurable via `orchestrator
 | [`internal/application/httpproxy/interceptor_authz.go`](../internal/application/httpproxy/interceptor_authz.go) | Per-request/per-stream L7 `AuthzInterceptor` and gRPC `PERMISSION_DENIED` formatting. |
 | [`internal/application/httpproxy/bridge.go`](../internal/application/httpproxy/bridge.go) | `SetAuthorizer`, anti-bypass `AuthzRequiresL7` guard, `OmitBody` support, `RespondForbidden`. |
 | [`internal/adapter/inbound/hbone/server.go`](../internal/adapter/inbound/hbone/server.go) | Hardened mTLS SPIFFE extraction, L4 `AuthorizeConnection` gate before local dial, `ConnectionMeta` enrichment. |
-| [`internal/application/proxy/server.go`](../internal/application/proxy/server.go) | Expose `SetAuthorizer` on `ServerSideService`. |
+| [`internal/adapter/inbound/hbone/open_tunnels.go`](../internal/adapter/inbound/hbone/open_tunnels.go) | Checks open tunnels again after a change, and closes those that are no longer allowed. |
+| [`internal/application/proxy/server.go`](../internal/application/proxy/server.go) | Expose `SetAuthorizer` and `PoliciesChanged` on `ServerSideService`. |
 | [`internal/application/proxy/client.go`](../internal/application/proxy/client.go) | Protocol-aware `RespondForbidden` on peer `403` in `ClientSideService`. |
 | [`internal/application/orchestrator/orchestrator.go`](../internal/application/orchestrator/orchestrator.go) | Build `authz.Engine`, wire to `ServerSideService` & `httpBridge`, sync snapshots and streaming updates. |
 

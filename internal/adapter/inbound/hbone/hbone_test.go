@@ -679,6 +679,10 @@ type recordingHBONEAuthorizer struct {
 	lastReq     model.AuthzRequest
 }
 
+func (a *recordingHBONEAuthorizer) RecheckConnection(ctx context.Context, req model.AuthzRequest, _ model.AuthzDecision) model.AuthzDecision {
+	return a.AuthorizeConnection(ctx, req)
+}
+
 func (a *recordingHBONEAuthorizer) AuthorizeConnection(_ context.Context, req model.AuthzRequest) model.AuthzDecision {
 	a.calls.Add(1)
 	a.mu.Lock()

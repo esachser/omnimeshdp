@@ -14,6 +14,9 @@ import (
 type Authorizer interface {
 	AuthorizeConnection(ctx context.Context, req model.AuthzRequest) model.AuthzDecision
 	AuthorizeHTTP(ctx context.Context, req model.AuthzRequest) model.AuthzDecision
+	// RecheckConnection evaluates the request of an open connection against the present
+	// policies. It is logged and counted only if the outcome differs from previous.
+	RecheckConnection(ctx context.Context, req model.AuthzRequest, previous model.AuthzDecision) model.AuthzDecision
 }
 
 // AuthzPolicyUpdater consumes Control Plane ScopeSnapshot and ScopeUpdate messages
