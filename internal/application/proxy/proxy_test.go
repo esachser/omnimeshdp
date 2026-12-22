@@ -79,6 +79,20 @@ func (m *mockSVIDProvider) GetClientTLSConfigByPID(ctx context.Context, pid uint
 
 func setupTestMTLS(t *testing.T, clientSPIFFEID, serverSPIFFEID string) (*tls.Config, *tls.Config) {
 	t.Helper()
+	bundle, genSVID := newTestTrustDomain(t)
+	td := bundle.TrustDomain()
+	cKey := genSVID(clientSPIFFEID)
+	sKey := genSVID(serverSPIFFEID)
+
+	clientTLS := tlsconfig.MTLSClientConfig(cKey, bundle, tlsconfig.AuthorizeMemberOf(td))
+	serverTLS := tlsconfig.MTLSServerConfig(sKey, bundle, tlsconfig.AuthorizeMemberOf(td))
+
+	return clientTLS, serverTLS
+}
+
+// newTestTrustDomain returns the bundle of a new CA and a function that issues its SVIDs.
+func newTestTrustDomain(t *testing.T) (*x509bundle.Bundle, func(spiffeID string) *x509svid.SVID) {
+	t.Helper()
 
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -145,14 +159,7 @@ func setupTestMTLS(t *testing.T, clientSPIFFEID, serverSPIFFEID string) (*tls.Co
 		}
 		return svid
 	}
-
-	cKey := genSVID(clientSPIFFEID)
-	sKey := genSVID(serverSPIFFEID)
-
-	clientTLS := tlsconfig.MTLSClientConfig(cKey, bundle, tlsconfig.AuthorizeMemberOf(td))
-	serverTLS := tlsconfig.MTLSServerConfig(sKey, bundle, tlsconfig.AuthorizeMemberOf(td))
-
-	return clientTLS, serverTLS
+	return bundle, genSVID
 }
 
 func TestClientSideService_ImpersonatesCallingProcessByPID(t *testing.T) {

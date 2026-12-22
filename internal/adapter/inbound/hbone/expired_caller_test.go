@@ -181,6 +181,7 @@ type rawAgent struct {
 	client *http.Client
 	addr   string
 	secret string
+	proof  string // of the node, sent when it is set
 }
 
 func newRawAgent(t *testing.T, addr string, config *tls.Config) *rawAgent {
@@ -215,6 +216,9 @@ func (a *rawAgent) renew(t *testing.T, secret string) int {
 		t.Fatal(err)
 	}
 	req.Header.Set(renewalHeader, secret)
+	if a.proof != "" {
+		req.Header.Set(hbone.HeaderNodeProof, a.proof)
+	}
 	resp, err := a.client.Do(req)
 	if err != nil {
 		return 0

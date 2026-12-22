@@ -79,6 +79,7 @@ type peerConn struct {
 
 	mu       sync.Mutex
 	identity string
+	node     string // the calling node, once it proved it
 	secret   string
 	expires  time.Time // zero when the other side showed no certificate
 	timer    *time.Timer
@@ -131,11 +132,22 @@ func (c *peerConn) closeIfExpired() {
 	_ = c.conn.Close()
 }
 
-// renew keeps the connection open until expires, if it is still open and belongs to identity.
-func (c *peerConn) renew(identity string, expires time.Time) bool {
+// belongsTo reports whether the connection comes from node. The first tunnel decides it.
+func (c *peerConn) belongsTo(node string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || identity == "" || identity != c.identity || !time.Now().Before(c.expires) {
+	if c.node == "" {
+		c.node = node
+	}
+	return c.node == node
+}
+
+// renew keeps the connection open until expires, if it is still open and belongs to
+// identity on node.
+func (c *peerConn) renew(identity, node string, expires time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || identity == "" || identity != c.identity || node != c.node || !time.Now().Before(c.expires) {
 		return false
 	}
 	if expires.After(c.expires) {
@@ -191,8 +203,8 @@ func (s *Server) watchCaller(caller *peerConn, state *tls.ConnectionState) {
 }
 
 // serveRenewal renews the connection whose secret the request carries. The request must
-// come over a connection that the same identity opened with a certificate that is valid
-// now. How long that connection itself was renewed does not count.
+// come over a connection that the same identity, on the same node, opened with a
+// certificate that is valid now. How long that connection itself was renewed does not count.
 func (s *Server) serveRenewal(w http.ResponseWriter, r *http.Request) {
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		http.Error(w, "A client certificate is required", http.StatusForbidden)
@@ -200,9 +212,10 @@ func (s *Server) serveRenewal(w http.ResponseWriter, r *http.Request) {
 	}
 	leaf := r.TLS.PeerCertificates[0]
 	identity := certificateIdentity(leaf)
+	node, err := s.callingNode(r)
 	value, ok := s.renewable.Load(r.Header.Get(headerRenewalSecret))
-	if !ok || !time.Now().Before(leaf.NotAfter) || !value.(*peerConn).renew(identity, leaf.NotAfter) {
-		log.Printf("Proxy HBONE server refused to renew a connection for %s from %s\n", identity, r.RemoteAddr)
+	if err != nil || !ok || !time.Now().Before(leaf.NotAfter) || !value.(*peerConn).renew(identity, node, leaf.NotAfter) {
+		log.Printf("Proxy HBONE server refused to renew a connection for %s on node %q from %s (node proof: %v)\n", identity, node, r.RemoteAddr, err)
 		// The same answer for every reason, so that it tells nothing about a secret.
 		http.Error(w, "No such connection of this caller", http.StatusNotFound)
 		return
@@ -250,11 +263,20 @@ func (c *Client) forgetDestination(conn *tls.Conn) {
 // CurrentTLSConfig returns the TLS configuration with the present certificate of a caller.
 type CurrentTLSConfig func(ctx context.Context) (*tls.Config, error)
 
+// NodeProof returns a new proof of the calling node for the receiving agent.
+type NodeProof func() (string, error)
+
+// renewalSource gives what a renewal needs to show. proof may be nil.
+type renewalSource struct {
+	config CurrentTLSConfig
+	proof  NodeProof
+}
+
 // connRenewer renews the connections to other agents that have open tunnels.
 type connRenewer struct {
 	// renew sends the secret of a connection over a new one opened with config. It returns
 	// the certificate that the destination shows there.
-	renew func(ctx context.Context, host, serverID, secret string, config *tls.Config) (*x509.Certificate, error)
+	renew func(ctx context.Context, host, serverID, secret, proof string, config *tls.Config) (*x509.Certificate, error)
 
 	mu    sync.Mutex
 	conns map[*tls.Conn]*renewedConn
@@ -267,9 +289,9 @@ type renewedConn struct {
 	secret         string
 	destination    *peerConn
 	stop           context.CancelFunc
-	// tunnels has the certificate source of each tunnel. Tunnels of several processes
+	// tunnels has the source of the certificate and the node proof of each tunnel. Tunnels of several processes
 	// of one service share a connection, and a process may end before the others.
-	tunnels map[*Tunnel]CurrentTLSConfig
+	tunnels map[*Tunnel]renewalSource
 }
 
 // connCertificates are the certificates that keep a connection open.
@@ -294,7 +316,7 @@ func (c connCertificates) expires() time.Time {
 }
 
 // add renews conn for as long as tunnel is open. certificate is what conn was opened with.
-func (c *connRenewer) add(conn *tls.Conn, destination *peerConn, tunnel *Tunnel, host, serverID string, certificate *tls.Certificate, current CurrentTLSConfig) error {
+func (c *connRenewer) add(conn *tls.Conn, destination *peerConn, tunnel *Tunnel, host, serverID string, certificate *tls.Certificate, source renewalSource) error {
 	leaf, err := leafCertificate(certificate)
 	if err != nil {
 		return err
@@ -314,12 +336,12 @@ func (c *connRenewer) add(conn *tls.Conn, destination *peerConn, tunnel *Tunnel,
 		ctx, cancel := context.WithCancel(context.Background())
 		renewed = &renewedConn{
 			host: host, serverID: serverID, secret: secret, destination: destination,
-			stop: cancel, tunnels: make(map[*Tunnel]CurrentTLSConfig),
+			stop: cancel, tunnels: make(map[*Tunnel]renewalSource),
 		}
 		c.conns[conn] = renewed
 		go c.run(ctx, renewed, connCertificates{own: leaf, destination: state.PeerCertificates[0]})
 	}
-	renewed.tunnels[tunnel] = current
+	renewed.tunnels[tunnel] = source
 	return nil
 }
 
@@ -398,18 +420,18 @@ func (c *connRenewer) renewOnce(ctx context.Context, conn *renewedConn, old conn
 	defer cancel()
 	destinationDue := !time.Now().Before(model.RenewCertificateAt(old.destination.NotBefore, old.destination.NotAfter))
 	c.mu.Lock()
-	sources := make([]CurrentTLSConfig, 0, len(conn.tunnels))
-	for _, current := range conn.tunnels {
-		sources = append(sources, current)
+	sources := make([]renewalSource, 0, len(conn.tunnels))
+	for _, source := range conn.tunnels {
+		sources = append(sources, source)
 	}
 	c.mu.Unlock()
 
 	err := errors.New("no tunnel is open")
-	for _, current := range sources {
+	for _, source := range sources {
 		var config *tls.Config
 		var certificate *tls.Certificate
 		var leaf *x509.Certificate
-		if config, err = current(ctx); err != nil {
+		if config, err = source.config(ctx); err != nil {
 			continue
 		}
 		if certificate, err = clientCertificate(config); err != nil {
@@ -425,11 +447,17 @@ func (c *connRenewer) renewOnce(ctx context.Context, conn *renewedConn, old conn
 			err = errors.New("there is no new certificate yet")
 			continue
 		}
-		destination, err := c.renew(ctx, conn.host, conn.serverID, conn.secret, config)
+		var proof string
+		if source.proof != nil {
+			if proof, err = source.proof(); err != nil {
+				continue
+			}
+		}
+		destination, err := c.renew(ctx, conn.host, conn.serverID, conn.secret, proof, config)
 		if err != nil {
 			return old, err
 		}
-		if !conn.destination.renew(certificateIdentity(destination), destination.NotAfter) {
+		if !conn.destination.renew(certificateIdentity(destination), "", destination.NotAfter) {
 			return old, fmt.Errorf("%w: it is closed or belongs to another service", errNotRenewable)
 		}
 		if destination.NotAfter.After(old.destination.NotAfter) {
@@ -456,7 +484,7 @@ func leafCertificate(certificate *tls.Certificate) (*x509.Certificate, error) {
 // sendRenewal sends the secret of the connection to renew over a new connection that is
 // used only for this, because only a new handshake shows that the destination still has a
 // valid certificate. It returns that certificate.
-func (c *Client) sendRenewal(ctx context.Context, host, serverID, secret string, config *tls.Config) (*x509.Certificate, error) {
+func (c *Client) sendRenewal(ctx context.Context, host, serverID, secret, proof string, config *tls.Config) (*x509.Certificate, error) {
 	certificate, err := clientCertificate(config)
 	if err != nil {
 		return nil, err
@@ -468,6 +496,9 @@ func (c *Client) sendRenewal(ctx context.Context, host, serverID, secret string,
 	}
 	req.Close = true // close the connection after the answer
 	req.Header.Set(headerRenewalSecret, secret)
+	if proof != "" {
+		req.Header.Set(HeaderNodeProof, proof)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

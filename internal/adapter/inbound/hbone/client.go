@@ -32,6 +32,8 @@ const (
 	HeaderSourceIdentity = "x-omnimesh-source-identity"
 	// HeaderSourceNode carries the calling node ID across the HBONE CONNECT handshake.
 	HeaderSourceNode = "x-omnimesh-source-node"
+	// HeaderNodeProof carries the token that proves the calling node, with mTLS.
+	HeaderNodeProof = "x-omnimesh-node-proof"
 )
 
 // TunnelOptions configures an HBONE CONNECT tunnel attempt.
@@ -52,6 +54,9 @@ type TunnelOptions struct {
 	// With it, the tunnel stays open when the certificate is replaced. Without it, the
 	// receiving agent closes the tunnel when the certificate in TLSConfig expires.
 	CurrentTLSConfig CurrentTLSConfig
+	// NodeProof returns a new proof of the calling node for the receiving agent, which
+	// refuses tunnels without one. It is used with TLSConfig.
+	NodeProof NodeProof
 }
 
 // Tunnel represents an established HTTP/2 HBONE CONNECT tunnel (after HTTP 200 OK).
@@ -426,6 +431,15 @@ func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) 
 	if opts.SourceNodeID != "" {
 		req.Header.Set(HeaderSourceNode, opts.SourceNodeID)
 	}
+	if opts.TLSConfig != nil && opts.NodeProof != nil {
+		proof, err := opts.NodeProof()
+		if err != nil {
+			_ = pw.Close()
+			cancelReq()
+			return nil, fmt.Errorf("%w: %w", domain.ErrTunnelFailed, err)
+		}
+		req.Header.Set(HeaderNodeProof, proof)
+	}
 	if opts.Identity != "" {
 		req.Header.Set(HeaderCallerIdentity, opts.Identity)
 		req.Header.Set(HeaderSourceIdentity, opts.Identity)
@@ -536,7 +550,7 @@ func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) 
 	if conn := usedConn.Load(); conn != nil && opts.CurrentTLSConfig != nil {
 		certificate, err := clientCertificate(opts.TLSConfig)
 		if err == nil {
-			err = c.renewer.add(conn, c.destination(conn), tunnel, opts.TargetHost, opts.ServerID, certificate, opts.CurrentTLSConfig)
+			err = c.renewer.add(conn, c.destination(conn), tunnel, opts.TargetHost, opts.ServerID, certificate, renewalSource{config: opts.CurrentTLSConfig, proof: opts.NodeProof})
 		}
 		if err != nil {
 			log.Printf("The HBONE tunnel to %s ends when the certificate of %q or of the destination expires, because it cannot be renewed: %v\n", opts.TargetHost, opts.Identity, err)

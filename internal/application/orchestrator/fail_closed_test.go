@@ -28,6 +28,19 @@ func (p serverTLSProvider) GetTLSConfig() (*tls.Config, error) { return &tls.Con
 
 func (p serverTLSProvider) GetServerTLSConfig() (*tls.Config, error) { return p.config, p.err }
 
+func (serverTLSProvider) SignNodeProof(string, string) (string, error) { return "", nil }
+
+func (serverTLSProvider) VerifyNodeProof(string, string) (string, string, error) {
+	return "", "", domain.ErrInvalidNodeProof
+}
+
+// noProofTLSProvider cannot prove the node to other agents.
+type noProofTLSProvider struct{}
+
+func (noProofTLSProvider) GetTLSConfig() (*tls.Config, error) { return &tls.Config{}, nil }
+
+func (noProofTLSProvider) GetServerTLSConfig() (*tls.Config, error) { return &tls.Config{}, nil }
+
 // clientOnlyTLSProvider cannot give a server configuration.
 type clientOnlyTLSProvider struct{}
 
@@ -55,6 +68,7 @@ func TestOrchestrator_FailsClosedWithoutTLS(t *testing.T) {
 		{"server TLS fails", serverTLSProvider{err: errors.New("no certificate")}, workingSVIDs, ""},
 		{"no server TLS", serverTLSProvider{}, workingSVIDs, ""},
 		{"provider without server TLS", clientOnlyTLSProvider{}, workingSVIDs, ""},
+		{"provider that cannot prove the node", noProofTLSProvider{}, workingSVIDs, ""},
 		{"control plane over http", workingTLS, workingSVIDs, "http://127.0.0.1:9091"},
 		{"control plane without a scheme", workingTLS, workingSVIDs, "127.0.0.1:9091"},
 	}

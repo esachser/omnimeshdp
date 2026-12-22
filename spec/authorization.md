@@ -77,7 +77,7 @@ sequenceDiagram
     AppA->>OutProxy: Outbound TCP / HTTP / gRPC
     OutProxy->>SPIRE: GetClientTLSConfigByPID(callerPID)
     SPIRE-->>OutProxy: Caller X.509 SVID + mTLS Config
-    OutProxy->>HBONE_S: mTLS HTTP/2 CONNECT<br/>(peer cert URI = caller SPIFFE ID,<br/>x-omnimesh-source-node, node-service-id, real-dest)
+    OutProxy->>HBONE_S: mTLS HTTP/2 CONNECT<br/>(peer cert URI = caller SPIFFE ID,<br/>x-omnimesh-node-proof, node-service-id, real-dest)
 
     Note over HBONE_S,Authz: L4 Authorization Gate (BEFORE dialing AppB)
     HBONE_S->>HBONE_S: Extract verified SPIFFE URI from r.TLS.PeerCertificates<br/>(NEVER trust L7/HTTP headers when r.TLS != nil)
@@ -206,8 +206,14 @@ For a policy `P` to match a request `(caller, dest)`:
      - If `Namespace != "" && Namespace != "*"`: requires `caller.IsWorkload && caller.Namespace == Namespace`.
      - If `Name != "" && Name != "*"`: requires `caller.IsWorkload && caller.ServiceName == Name`.
    - **Source Labels (`Source.Labels`)**:
-     - If non-empty: every `(k, v)` must match simultaneously (AND logic) against `req.SourceLabels` (if provided) or against a workload endpoint's `Labels` in `sourceLabelsByNode[{caller.Namespace, caller.ServiceName, req.SourceNodeID}]` (falling back to `sourceLabelsBySvc[{caller.Namespace, caller.ServiceName}]`). If no endpoint label set matches (or labels are unknown), the source selector does **not** match (fail-closed).
-     - **Limit (until roadmap E04-10):** `req.SourceNodeID` comes from `x-omnimesh-source-node`, which the calling agent writes and the receiver cannot verify yet. Any instance of the caller's service can name another node, an unknown node or none (which falls back to the labels of all instances). So source labels are **not** a security boundary between instances of the same service. They cannot be borrowed from another service, because the lookup is keyed by the verified caller identity.
+     - If non-empty: every `(k, v)` must match simultaneously (AND logic) against `req.SourceLabels` (if provided) or against a workload endpoint's `Labels` in `sourceLabelsByNode[{caller.Namespace, caller.ServiceName, req.SourceNodeID}]`. If the instance is unknown (no verified node, or no instance of the service on that node), the safe answer depends on the action: an `ALLOW` policy does **not** match, and a `DENY` policy matches if any instance of the service has the labels (`sourceLabelsBySvc[{caller.Namespace, caller.ServiceName}]`).
+     - `req.SourceNodeID` is the node that the calling agent proved (roadmap E04-10), never the plain `x-omnimesh-source-node` header:
+       - Each `CONNECT` and each connection renewal carries `x-omnimesh-node-proof`, a JWT of type `omnimesh-node-proof+jwt` that the calling agent signs with the private key of its own node SVID. It holds the node id (`sub`), the destination node (`aud`, `omnimesh:tunnel:<node id>`), an expiry of one minute, and the node certificate (`x5c`). No extra call to SPIRE is needed.
+       - The receiving agent checks the certificate against the SPIRE trust bundle, the signature, that the certificate is the identity of the named node (`control_plane.node_spiffe_id_template`), the audience and the expiry. The clocks of two nodes may differ by one minute.
+       - A tunnel without a valid proof gets HTTP `401` before any policy runs, and the log gives the reason. All tunnels of one connection must come from the same node, and only that node can renew the connection. A refused renewal gets the usual `404`.
+       - **Upgrade all agents together:** an older agent sends no proof, so upgraded agents refuse its tunnels.
+       - With SPIRE disabled (development only) there is no proof, and the header is used as the caller wrote it.
+     - **Limits:** two instances of one service on the same node with different labels cannot be told apart: if any of them has the labels, the selector matches. A copied proof works for at most two minutes, only towards the same destination node, and only together with a certificate of the calling service.
 3. **Destination Selector (`P.Destination`) & Ports**:
    - **Namespace & Name**: `""` or `"*"` matches any; otherwise exact equality with resolved `(DestNamespace, DestServiceName)`.
    - **Destination Labels (`Destination.Labels`)**: every `(k, v)` must match `req.DestLabels` (AND logic).

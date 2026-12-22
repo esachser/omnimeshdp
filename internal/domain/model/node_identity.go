@@ -5,6 +5,7 @@ package model
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/esachser/omnimeshdp/internal/domain"
 )
@@ -40,6 +41,20 @@ func ExpectedNodeSPIFFEID(template, trustDomain, nodeID string) (string, error) 
 // taken from one node is of no use to another.
 func ServiceProofAudience(nodeSPIFFEID string) string {
 	return "omnimesh:announce:" + nodeSPIFFEID
+}
+
+const (
+	// NodeProofLifetime is how long the proof that a tunnel comes from a node is valid.
+	// Each tunnel gets a new one.
+	NodeProofLifetime = time.Minute
+	// NodeProofClockSkew is how much the clocks of two nodes may differ.
+	NodeProofClockSkew = time.Minute
+)
+
+// NodeProofAudience returns the audience of the proofs that callers send to the agent of
+// nodeID, so a proof sent to one node is of no use at another.
+func NodeProofAudience(nodeID string) string {
+	return "omnimesh:tunnel:" + nodeID
 }
 
 // ValidateNodeID reports whether id can be used as a node id: 1 to 253 letters,

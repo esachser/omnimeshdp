@@ -1355,7 +1355,7 @@ func (p *compiledPolicy) matchesL4(
 	destPort int,
 	engineTrustDomain string,
 ) bool {
-	if !matchesSourceSelector(snap, p.source, caller, req, engineTrustDomain) {
+	if !matchesSourceSelector(snap, p.source, p.action, caller, req, engineTrustDomain) {
 		return false
 	}
 	if !matchesDestSelector(p.dest, destNS, destName, req.DestLabels) {
@@ -1372,6 +1372,7 @@ func (p *compiledPolicy) matchesL4(
 func matchesSourceSelector(
 	snap *authzSnapshot,
 	sel compiledSelector,
+	action model.AuthzAction,
 	caller model.SPIFFEIdentity,
 	req model.AuthzRequest,
 	engineTrustDomain string,
@@ -1417,6 +1418,11 @@ func matchesSourceSelector(
 				}]
 			}
 			if len(candidates) == 0 {
+				// The labels of the calling instance are not known. An ALLOW policy must
+				// not match then. A DENY policy matches if any instance has the labels.
+				if action != model.AuthzActionDeny {
+					return false
+				}
 				candidates = snap.sourceLabelsBySvc[serviceKey{
 					namespace: caller.Namespace,
 					name:      caller.ServiceName,

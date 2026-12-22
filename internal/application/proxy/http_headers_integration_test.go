@@ -21,7 +21,9 @@ import (
 
 	omnimeshv1 "github.com/esachser/omnimeshcontrol/api/gen/omnimesh/v1"
 	"github.com/esachser/omnimeshdp/internal/adapter/inbound/hbone"
+	"github.com/esachser/omnimeshdp/internal/adapter/outbound/spiffe"
 	"github.com/esachser/omnimeshdp/internal/application/httpproxy"
+	"github.com/esachser/omnimeshdp/internal/application/nodeidentity"
 	"github.com/esachser/omnimeshdp/internal/application/proxy"
 	"github.com/esachser/omnimeshdp/internal/domain"
 	"github.com/esachser/omnimeshdp/internal/domain/model"
@@ -50,6 +52,21 @@ type meshHarness struct {
 	router        *proxy.Router
 	clientAddr    string
 	serverAddr    string
+}
+
+// newTestNodes returns the identity service of each node, with the node's own SVID.
+func newTestNodes(t *testing.T) func(nodeID string) *nodeidentity.Service {
+	t.Helper()
+	bundle, issue := newTestTrustDomain(t)
+	return func(nodeID string) *nodeidentity.Service {
+		t.Helper()
+		svid := issue("spiffe://omnimesh.local/omnimesh/node/" + nodeID)
+		nodes, err := nodeidentity.New(spiffe.NewNodeProofs(svid, bundle), "", "omnimesh.local", nodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return nodes
+	}
 }
 
 func startMTLSMeshHarness(
@@ -85,6 +102,11 @@ func startMTLSMeshHarness(
 
 	serverSvc := proxy.NewServerSideService(serverAddr, serverTLS)
 	serverSvc.SetNodeID("node-b")
+	nodes := func(string) *nodeidentity.Service { return nil }
+	if !spireDisabled {
+		nodes = newTestNodes(t)
+		serverSvc.SetNodeVerifier(nodes("node-b"))
+	}
 	serverSvc.SetHTTPBridge(bridge)
 	serverSvc.SetServices([]model.NodeServiceInfo{
 		{
@@ -154,6 +176,7 @@ func startMTLSMeshHarness(
 			spiffeID:  callerSPIFFEID,
 			errByPID:  make(map[uint64]error),
 		})
+		clientSvc.SetNodeProver(nodes("node-a"))
 	}
 	go func() { _ = clientSvc.Serve(ctx, clientLn) }()
 
