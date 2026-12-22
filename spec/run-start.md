@@ -41,7 +41,7 @@ The agent keeps the configuration it uses in a file, so that it can start while 
 | `control_plane.saved_config_file` | `CONTROL_PLANE_SAVED_CONFIG_FILE` | Linux: `/var/lib/omnimeshdp/saved-config.json`. macOS: `/Library/Application Support/OmnimeshDP/saved-config.json`. Windows: `%ProgramData%\OmnimeshDP\saved-config.json` |
 | `control_plane.saved_config_max_age` | `CONTROL_PLANE_SAVED_CONFIG_MAX_AGE` | `24h`. `0` turns the saved configuration off |
 
-- It has services, routes, traffic and authorization policies and namespaces. It has no keys, certificates or tokens. The health of endpoints is left out, because it would be out of date.
+- It has services, routes, traffic and authorization policies, namespaces and blocked nodes. It has no keys, certificates or tokens. The health of endpoints is left out, because it would be out of date.
 - It is written 5 seconds after a change and when the agent stops. A configuration that could not be applied at the start is not saved.
 - The age counts from the last moment the agent was known to be connected, not from the last change.
 - Only the agent's user and administrators can access the file. The agent does not use it, and logs why, if others can write to it, if it belongs to another user, if it is damaged or too old, or if it is of another node or control plane address.

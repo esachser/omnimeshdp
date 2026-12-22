@@ -87,6 +87,8 @@ var (
 	// ErrControlPlaneRefused means that the control plane answered and does not accept
 	// this node. Being unreachable, or having a problem of its own, is not a refusal.
 	ErrControlPlaneRefused = errors.New("the control plane refuses this node")
+	// ErrNodeBlocked means that an operator blocked the node on the other side.
+	ErrNodeBlocked = errors.New("the node is blocked")
 	// ErrNoSavedConfig means that no configuration was saved yet.
 	ErrNoSavedConfig = errors.New("no saved configuration")
 	// ErrSavedConfigUnusable means that there is a saved configuration that must not be

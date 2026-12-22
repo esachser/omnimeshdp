@@ -24,6 +24,7 @@ import (
 	"github.com/esachser/omnimeshdp/internal/application/agent"
 	"github.com/esachser/omnimeshdp/internal/application/authz"
 	"github.com/esachser/omnimeshdp/internal/application/httpproxy"
+	"github.com/esachser/omnimeshdp/internal/application/nodegate"
 	"github.com/esachser/omnimeshdp/internal/application/nodeidentity"
 	"github.com/esachser/omnimeshdp/internal/application/proxy"
 	"github.com/esachser/omnimeshdp/internal/application/savedconfig"
@@ -93,6 +94,7 @@ type Orchestrator struct {
 	controlPlaneClient outbound.ControlPlaneClient
 	controlPlaneAgent  *agent.ControlPlaneAgent
 	router             *proxy.Router
+	nodeGate           *nodegate.Gate
 	authzEngine        *authz.Engine
 	packetProcessor    outbound.PacketProcessor
 	processorCancel    context.CancelFunc
@@ -526,6 +528,9 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	o.serverSideService = proxy.NewServerSideService(o.config.Listeners.ExternalAddr, serverTLS)
 	o.serverSideService.SetNodeID(o.config.ControlPlane.NodeID)
+	o.nodeGate = nodegate.New()
+	o.clientSideService.SetNodeGate(o.nodeGate)
+	o.serverSideService.SetNodeGate(o.nodeGate)
 	if serverTLS != nil {
 		// Answer as the destination service, never as the node (RFC-0007, E04-3).
 		certs, ok := o.svidProvider.(outbound.WorkloadCertificateProvider)
@@ -631,6 +636,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return err
 	}
 	o.router.ApplySnapshot(snapshot)
+	o.nodeGate.ApplySnapshot(snapshot)
 	if o.authzEngine != nil {
 		o.authzEngine.ApplySnapshot(snapshot)
 	}
@@ -658,6 +664,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		log.Printf("Router: applying updated ScopeSnapshot received upon reconnect (%d services, %d routes, %d authz policies, %d namespaces)\n",
 			len(newSnapshot.Services), len(newSnapshot.Routes), len(newSnapshot.AuthzPolicies), len(newSnapshot.Namespaces))
 		o.router.ApplySnapshot(newSnapshot)
+		o.nodeGate.ApplySnapshot(newSnapshot)
 		if o.authzEngine != nil {
 			o.authzEngine.ApplySnapshot(newSnapshot)
 			o.serverSideService.PoliciesChanged()
@@ -762,6 +769,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		defer o.wg.Done()
 		err := o.controlPlaneAgent.StreamUpdates(ctx, func(update *omnimeshv1.ScopeUpdate) {
 			o.router.ApplyUpdate(update)
+			o.nodeGate.ApplyUpdate(update)
 			if o.authzEngine != nil {
 				o.authzEngine.ApplyUpdate(update)
 				if affectsAuthorization(update) {

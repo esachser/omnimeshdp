@@ -37,7 +37,7 @@ type openTunnel struct {
 	authorized bool // req and decision are set
 	missed     bool // a check happened before authorized was set
 	rawTCP     bool // its bytes are copied without looking at HTTP requests
-	closed     bool // by a check
+	closed     bool // by the server, because it is no longer allowed
 	ended      bool // the handler is about to return, so w must not be used
 }
 
@@ -83,6 +83,15 @@ func (t *openTunnel) recheck(ctx context.Context, authorizer inbound.Authorizer)
 	log.Printf("Closing the open tunnel from %s (%s) to %s/%s: the policies no longer allow it (reason=%s, policy=%q)\n",
 		t.req.CallerIdentity, t.req.SourceAddr, t.req.DestNamespace, t.req.DestServiceName, reason, t.decision.MatchedPolicy)
 	t.closeLocked()
+}
+
+// close closes the tunnel, unless it already ends.
+func (t *openTunnel) close() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.closed && !t.ended {
+		t.closeLocked()
+	}
 }
 
 // closeLocked resets the HTTP/2 stream (RFC 9113 section 8.5), so the caller does not take the end for a complete

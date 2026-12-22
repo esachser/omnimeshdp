@@ -11,9 +11,9 @@ This document specifies how **OmniMeshDP** evaluates and enforces service-to-ser
 3. **Destination-Side Enforcement**: Authorization is enforced at the **destination agent** (server side), at the exact boundary where mTLS terminates (`hbone.Server` for L4 and `httpproxy.Bridge` for L7). The source agent establishes mTLS using the calling workload's delegated SPIRE SVID (`WorkloadSVIDProvider`), proving caller identity to the destination agent.
    - **Destination identity (E04-3, omnimeshcontrol RFC-0007)**: the destination agent proves the *destination service's* identity, not the node's. The caller sends `model.ServiceSNI(spiffe_id)` as the TLS server name, where `spiffe_id` is `ServiceInfo.spiffe_id` from the control plane, and accepts only a leaf certificate whose single URI SAN is exactly that ID. The destination agent finds the process listening on each local service's port (`procinfo.ListeningPID`: the TCP table on Windows, `/proc` on Linux), asks SPIRE for that process's SVID through the Delegated Identity API, and presents the SVID whose ID matches the server name. A node that announces a service whose process it does not run cannot complete the handshake, and a tunnel may only reach the service its connection verified (otherwise `421 Misdirected Request`). Without the expected ID (`ErrDestinationIdentityUnknown`) or without a trust bundle (`ErrNoTrustBundle`) no mTLS tunnel is opened. The service's process must listen in the agent's network namespace, and one process per port; services elsewhere are not reachable over mTLS.
    - **End of a certificate (E04-11, E04-13)**: TLS verifies a certificate only when the connection opens. When a certificate expires, the open tunnels stay, as in Istio and Linkerd, so that long connections of healthy services, for example of a database pool, are not cut. New tunnels need a connection whose two certificates are valid: `hbone.Server` refuses them with HTTP `401`, and `hbone.Client` opens another connection.
-     - **A banned node therefore keeps its open tunnels** until one side closes them. Task E04-12 will close them when an operator blocks the node.
+     - **A node that is only banned in SPIRE therefore keeps its open tunnels** until one side closes them. Block it with `omnimeshctl node block` as well, which closes them at once (§6.4).
      - New tunnels move to a new connection in the last quarter of the life of either certificate. Exception: SPIRE has not given a new certificate yet.
-     - `spire.disconnect_expired_cert` (env `SPIRE_DISCONNECT_EXPIRED_CERT`, default `false`) also closes the open tunnels when a certificate expires. Then a banned node loses all access when its last certificate ends, but healthy applications must connect again too, with certificates of one hour at least once an hour. Set it on all agents, because each side closes on its own.
+     - `spire.disconnect_expired_cert` (env `SPIRE_DISCONNECT_EXPIRED_CERT`, default `false`) also closes the open tunnels when a certificate expires. Then a node that is only banned in SPIRE loses all access when its last certificate ends, but healthy applications must connect again too, with certificates of one hour at least once an hour. Set it on all agents, because each side closes on its own.
    - **Process with several identities**: each service needs its own SPIRE selectors, so a process should match one identity. If it matches more, the agent logs a warning naming them. Such a process can still *receive* tunnels, because the agent presents the identity the caller asked for, but its *outgoing* connections are refused (`ErrAmbiguousIdentity`): the agent cannot tell which service is calling, and guessing could give it another service's permissions.
 4. **Layered L4 and L7 Protection**:
    - **L4 Connection Gate (`hbone.Server`)**: Evaluates identity, target service, destination port, and labels *before* dialing the local target workload TCP socket.
@@ -54,8 +54,8 @@ OmniMeshDP receives authorization state over the persistent bidirectional `Agent
 ### Control Plane Lifecycle Guarantees
 
 1. **Step 3 Initialization (Fail-Closed)**: `authz.Engine` is constructed during Orchestrator Step 3 *before* listeners start serving traffic, immediately enforcing `AuthorizationConfig` (`strict` default-deny) and any configured `local_policies`.
-2. **Step 5 Initial Snapshot**: Immediately after `RegisterAndGetSnapshot` succeeds, `o.authzEngine.ApplySnapshot(snapshot)` compiles and publishes the initial authorization snapshot alongside `o.router.ApplySnapshot(snapshot)`.
-3. **Step 9 Incremental Updates**: Every `ScopeUpdate` received on `StreamUpdates` is forwarded to both `o.router.ApplyUpdate(update)` and `o.authzEngine.ApplyUpdate(update)`.
+2. **Step 5 Initial Snapshot**: Immediately after `RegisterAndGetSnapshot` succeeds, `o.authzEngine.ApplySnapshot(snapshot)` compiles and publishes the initial authorization snapshot alongside `o.router.ApplySnapshot(snapshot)` and `o.nodeGate.ApplySnapshot(snapshot)`.
+3. **Step 9 Incremental Updates**: Every `ScopeUpdate` received on `StreamUpdates` is forwarded to `o.router.ApplyUpdate(update)`, `o.nodeGate.ApplyUpdate(update)` and `o.authzEngine.ApplyUpdate(update)`.
 4. **Reconnect & Disconnect Resilience**: When the gRPC stream disconnects, `ControlPlaneAgent` retains the active snapshot so authorized traffic continues unimpeded and unauthorized traffic remains blocked. On reconnect, `SetSnapshotHandler` invokes `o.authzEngine.ApplySnapshot(newSnapshot)`, replacing any stale control-plane policies that were deleted while disconnected.
 
 ---
@@ -307,7 +307,22 @@ The connection itself is also checked again, like in Istio (ztunnel) and Linkerd
 - **Labels of the caller**: when the calling instance has no route any more, for example because its node shuts down, its last known labels count. Otherwise an `ALLOW` policy with source labels would cut its last connections.
 - **Limit**: a gRPC stream or HTTP request that is already running is not stopped by a rule for requests, only by a policy for the connection.
 
-### 6.4 Protocol-Aware Deny Responses & Outbound Fail-Fast
+### 6.4 Blocked Nodes
+
+An operator blocks a node that was taken over with `omnimeshctl node block` (E04-12, omnimeshcontrol RFC-0007). The control plane sends the ids of all blocked nodes in the field `blocked_nodes` of `ScopeSnapshot` and changes in `ScopeUpdate`. Teleport calls the same thing a [lock](https://goteleport.com/docs/identity-governance/locking/). Each agent then has no connections with the node, in both directions:
+
+- **Tunnels from the node**: `hbone.Server` closes the open ones and answers new ones with `403`. It does this after the proof of the calling node, so a blocked node cannot use the name of another node.
+- **Tunnels to the node**: `ClientSideService` closes the open ones and opens no new ones. The router does not choose endpoints on the node (`spec/routing.md` §3.1).
+- **At once**: without the delay of §6.3. The application on the other side sees a reset, not the end of the data.
+- **Not a policy**: the check is `nodegate.Gate`, not the authorization engine. No `ALLOW` policy, dry run or `authorization.mode` can allow a blocked node.
+- **Restarts**: the blocked nodes are part of the saved configuration (`spec/run-start.md`), so they stay blocked when the agent restarts while the control plane is down.
+
+Limits:
+
+- An agent that is not connected to the control plane learns of a block when it connects again.
+- Without SPIRE a node's name is not proven, so a blocked node can call itself something else.
+
+### 6.5 Protocol-Aware Deny Responses & Outbound Fail-Fast
 
 | Target Protocol | Inbound Rejection (`hbone.Server` / `httpproxy.Bridge`) | Outbound Client Experience (`ClientSideService` + `RespondForbidden`) |
 |---|---|---|
@@ -404,8 +419,9 @@ An optional `inbound.AuthzDecisionObserver` hook (configurable via `orchestrator
 | [`internal/application/httpproxy/bridge.go`](../internal/application/httpproxy/bridge.go) | `SetAuthorizer`, anti-bypass `AuthzRequiresL7` guard, `OmitBody` support, `RespondForbidden`. |
 | [`internal/adapter/inbound/hbone/server.go`](../internal/adapter/inbound/hbone/server.go) | Hardened mTLS SPIFFE extraction, L4 `AuthorizeConnection` gate before local dial, `ConnectionMeta` enrichment. |
 | [`internal/adapter/inbound/hbone/open_tunnels.go`](../internal/adapter/inbound/hbone/open_tunnels.go) | Checks open tunnels again after a change, and closes those that are no longer allowed. |
+| [`internal/application/nodegate/gate.go`](../internal/application/nodegate/gate.go) | Refuses connections with blocked nodes and closes the open ones (§6.4). |
 | [`internal/application/proxy/server.go`](../internal/application/proxy/server.go) | Expose `SetAuthorizer` and `PoliciesChanged` on `ServerSideService`. |
-| [`internal/application/proxy/client.go`](../internal/application/proxy/client.go) | Protocol-aware `RespondForbidden` on peer `403` in `ClientSideService`. |
+| [`internal/application/proxy/client.go`](../internal/application/proxy/client.go) | Protocol-aware `RespondForbidden` on peer `403` in `ClientSideService`; closes tunnels to blocked nodes. |
 | [`internal/application/orchestrator/orchestrator.go`](../internal/application/orchestrator/orchestrator.go) | Build `authz.Engine`, wire to `ServerSideService` & `httpBridge`, sync snapshots and streaming updates. |
 
 ### Verification Coverage

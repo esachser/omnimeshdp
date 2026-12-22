@@ -50,6 +50,8 @@ type Server struct {
 	tunnels         openTunnels
 	policiesChanged chan struct{} // see PoliciesChanged
 
+	nodeGate inbound.NodeGate // see SetNodeGate
+
 	// nodes checks which node calls, see callingNode.
 	nodes inbound.NodeVerifier
 
@@ -265,6 +267,14 @@ func (s *Server) SetHTTPBridge(bridge inbound.HTTPStreamBridge) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	s.httpBridge = bridge
+}
+
+// SetNodeGate makes the server refuse tunnels from blocked nodes, whatever the policies
+// say, and close the open ones when a node is blocked.
+func (s *Server) SetNodeGate(gate inbound.NodeGate) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	s.nodeGate = gate
 }
 
 // SetAuthorizer configures an inbound Authorizer evaluated at L4 connection establishment,
@@ -735,6 +745,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqCtx, tunnel, endTunnel := s.tunnels.add(reqCtx, w)
 	defer endTunnel()
 
+	s.cfgMu.RLock()
+	gate := s.nodeGate
+	s.cfgMu.RUnlock()
+	if gate != nil {
+		leaveNode, err := gate.Enter(sourceNodeID, tunnel.close)
+		if err != nil {
+			log.Printf("Proxy HBONE server refused a tunnel from %s, node %q: %v\n", r.RemoteAddr, sourceNodeID, err)
+			recordOutcome("forbidden")
+			span.SetAttributes(model.MetricAttribute{Key: outbound.AttrHTTPStatusCode, Value: "403"})
+			span.SetError(err, err.Error())
+			span.End()
+			http.Error(w, "Forbidden", http.StatusForbidden) // RFC 9110 section 15.5.4
+			return
+		}
+		defer leaveNode()
+	}
+
 	authzRequiresL7 := false
 	if authorizer != nil {
 		authzReq := model.AuthzRequest{
@@ -863,7 +890,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		bridgeErr := httpBridge.Bridge(reqCtx, hboneConn, targetConn, meta)
 		if tunnel.wasClosed() {
 			recordOutcome("revoked")
-			span.SetError(nil, "no longer allowed by authorization policy")
+			span.SetError(nil, "no longer allowed")
 		} else if bridgeErr != nil {
 			log.Printf("Inbound HTTP bridge error for %s: %v\n", destAddr, bridgeErr)
 			recordOutcome("error")
@@ -948,7 +975,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if tunnel.wasClosed() {
 		recordOutcome("revoked")
-		span.SetError(nil, "no longer allowed by authorization policy")
+		span.SetError(nil, "no longer allowed")
 	} else {
 		recordOutcome("success")
 	}

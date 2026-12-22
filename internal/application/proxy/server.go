@@ -78,6 +78,12 @@ func (s *ServerSideService) SetAuthorizer(authorizer inbound.Authorizer) {
 	s.server.SetAuthorizer(authorizer)
 }
 
+// SetNodeGate makes the server refuse tunnels from blocked nodes, and close the open ones
+// when a node is blocked.
+func (s *ServerSideService) SetNodeGate(gate inbound.NodeGate) {
+	s.server.SetNodeGate(gate)
+}
+
 // PoliciesChanged makes the server check its open connections again, and close those that
 // the authorizer no longer allows.
 func (s *ServerSideService) PoliciesChanged() {
