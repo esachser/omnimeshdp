@@ -24,6 +24,7 @@ import (
 	"github.com/esachser/omnimeshdp/internal/application/agent"
 	"github.com/esachser/omnimeshdp/internal/application/authz"
 	"github.com/esachser/omnimeshdp/internal/application/httpproxy"
+	"github.com/esachser/omnimeshdp/internal/application/nodeidentity"
 	"github.com/esachser/omnimeshdp/internal/application/proxy"
 	"github.com/esachser/omnimeshdp/internal/application/savedconfig"
 	"github.com/esachser/omnimeshdp/internal/application/service"
@@ -293,15 +294,31 @@ func NewOrchestrator(opts ...Option) *Orchestrator {
 	return o
 }
 
+// nodeTrustDomain returns the trust domain of the nodes.
+func (o *Orchestrator) nodeTrustDomain() string {
+	if o.config.Spire.TrustDomain != "" {
+		return o.config.Spire.TrustDomain
+	}
+	id, _ := model.ParseSPIFFEIdentity(o.config.Spire.ServerSVID)
+	return id.TrustDomain
+}
+
 // nodeSPIFFEID returns the SPIFFE ID the control plane expects of this node.
 func (o *Orchestrator) nodeSPIFFEID() (string, error) {
-	trustDomain := o.config.Spire.TrustDomain
-	if trustDomain == "" {
-		if id, ok := model.ParseSPIFFEIdentity(o.config.Spire.ServerSVID); ok {
-			trustDomain = id.TrustDomain
-		}
+	return model.ExpectedNodeSPIFFEID(o.config.ControlPlane.NodeIdentityTemplate, o.nodeTrustDomain(), o.config.ControlPlane.NodeID)
+}
+
+// nodeIdentities returns how this node proves itself to other agents and checks them.
+func (o *Orchestrator) nodeIdentities() (*nodeidentity.Service, error) {
+	proofs, ok := o.tlsProvider.(outbound.NodeProofProvider)
+	if !ok {
+		return nil, fmt.Errorf("%w: the TLS provider cannot prove the node to other agents", domain.ErrSpireConnectionFailed)
 	}
-	return model.ExpectedNodeSPIFFEID(o.config.ControlPlane.NodeIdentityTemplate, trustDomain, o.config.ControlPlane.NodeID)
+	nodes, err := nodeidentity.New(proofs, o.config.ControlPlane.NodeIdentityTemplate, o.nodeTrustDomain(), o.config.ControlPlane.NodeID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", domain.ErrNodeIdentityMismatch, err)
+	}
+	return nodes, nil
 }
 
 // serviceProver returns how this node proves its services to the control plane, or nil
@@ -518,6 +535,14 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			return fmt.Errorf("%w: the SVID provider cannot give service certificates", domain.ErrSpireConnectionFailed)
 		}
 		o.serverSideService.SetServiceCertificates(serviceidentity.NewResolver(o.processFinder(), certs))
+		nodes, err := o.nodeIdentities()
+		if err != nil {
+			_ = intLn.Close()
+			_ = extLn.Close()
+			return err
+		}
+		o.clientSideService.SetNodeProver(nodes)
+		o.serverSideService.SetNodeVerifier(nodes)
 	}
 	if o.telemetry != nil {
 		o.serverSideService.SetTelemetry(o.telemetry)

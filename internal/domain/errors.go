@@ -69,6 +69,8 @@ var (
 	ErrNodeIdentityMismatch = errors.New("step 2 failed: the agent's SVID does not name its node id")
 	// ErrInvalidNodeID means the configured node id cannot be part of a SPIFFE ID.
 	ErrInvalidNodeID = errors.New("invalid node id")
+	// ErrInvalidNodeProof means that a caller did not prove on which node it runs.
+	ErrInvalidNodeProof = errors.New("the proof of the calling node is not valid")
 	// ErrInvalidNodeIdentityTemplate means control_plane.node_spiffe_id_template is unusable.
 	ErrInvalidNodeIdentityTemplate  = errors.New("invalid node SPIFFE ID template")
 	ErrPortBindFailed               = errors.New("step 3 failed: could not open internal/external ports")

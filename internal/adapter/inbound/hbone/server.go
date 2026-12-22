@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/esachser/omnimeshdp/internal/adapter/sockmark"
+	"github.com/esachser/omnimeshdp/internal/domain"
 	"github.com/esachser/omnimeshdp/internal/domain/model"
 	"github.com/esachser/omnimeshdp/internal/port/inbound"
 	"github.com/esachser/omnimeshdp/internal/port/outbound"
@@ -46,6 +48,9 @@ type Server struct {
 	// sniServices maps a server name to the "namespace/name" of the local service
 	// that answered it, so a tunnel can only reach the service it verified.
 	sniServices sync.Map
+
+	// nodes checks which node calls, see callingNode.
+	nodes inbound.NodeVerifier
 
 	// callerConns has the open connections, renewable those that can be renewed by
 	// their secret. See renewal.go.
@@ -279,6 +284,30 @@ func (s *Server) SetServiceCertificates(resolver inbound.ServiceCertificateResol
 	s.serviceCerts = resolver
 }
 
+// SetNodeVerifier makes the server refuse, with mTLS, every tunnel that does not prove
+// which node calls. Without it, the calling node stays unknown. Call it before Serve.
+func (s *Server) SetNodeVerifier(nodes inbound.NodeVerifier) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	s.nodes = nodes
+}
+
+// callingNode returns the node that r comes from. With mTLS it is what the caller proved,
+// or "" when the server has no verifier. Without mTLS nothing about a caller is verified,
+// so it is what the caller says.
+func (s *Server) callingNode(r *http.Request) (string, error) {
+	if r.TLS == nil {
+		return r.Header.Get(HeaderSourceNode), nil
+	}
+	s.cfgMu.RLock()
+	nodes := s.nodes
+	s.cfgMu.RUnlock()
+	if nodes == nil {
+		return "", nil
+	}
+	return nodes.VerifyNode(r.Header.Get(HeaderNodeProof))
+}
+
 func (s *Server) serviceCertificates() inbound.ServiceCertificateResolver {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
@@ -509,7 +538,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	nodeServiceID := r.Header.Get(HeaderNodeServiceID)
 	realDest := r.Header.Get(HeaderRealDest)
-	sourceNodeID := r.Header.Get(HeaderSourceNode)
+	sourceNodeID, err := s.callingNode(r)
+	if err == nil && sourceNodeID != "" {
+		if caller, ok := r.Context().Value(callerConnKey{}).(*peerConn); ok && !caller.belongsTo(sourceNodeID) {
+			err = fmt.Errorf("%w: another node opened this connection", domain.ErrInvalidNodeProof)
+		}
+	}
+	if err != nil {
+		if metrics != nil {
+			metrics.AddCounter(r.Context(), outbound.MetricHBONEStreamsTotal, 1,
+				model.MetricAttribute{Key: outbound.MetricAttrPeerNode, Value: "unknown"},
+				model.MetricAttribute{Key: outbound.MetricAttrDestinationService, Value: "unknown"},
+				model.MetricAttribute{Key: outbound.MetricAttrDirection, Value: "ingress"},
+				model.MetricAttribute{Key: outbound.MetricAttrResult, Value: "unauthorized"},
+			)
+		}
+		log.Printf("Proxy HBONE server refused a tunnel from %s, which says it is node %q: %v\n", r.RemoteAddr, r.Header.Get(HeaderSourceNode), err)
+		http.Error(w, "The calling node is not proven", http.StatusUnauthorized)
+		return
+	}
 
 	// Only services registered on this node are dialed. The intercepted address in
 	// x-omnimesh-real-dest comes from the caller, so it is used for logs and service

@@ -226,6 +226,14 @@ func (m *mockTLSProvider) GetServerTLSConfig() (*tls.Config, error) {
 	return &tls.Config{}, nil
 }
 
+func (m *mockTLSProvider) SignNodeProof(nodeID, audience string) (string, error) {
+	return nodeID + " for " + audience, nil
+}
+
+func (m *mockTLSProvider) VerifyNodeProof(string, string) (string, string, error) {
+	return "", "", domain.ErrInvalidNodeProof
+}
+
 // Mock net.Listener
 type mockListener struct {
 	addr   string

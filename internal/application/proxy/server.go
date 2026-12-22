@@ -37,6 +37,11 @@ func (s *ServerSideService) SetServiceCertificates(resolver inbound.ServiceCerti
 	s.server.SetServiceCertificates(resolver)
 }
 
+// SetNodeVerifier makes the server refuse tunnels that do not prove which node calls.
+func (s *ServerSideService) SetNodeVerifier(nodes inbound.NodeVerifier) {
+	s.server.SetNodeVerifier(nodes)
+}
+
 // SetTLSConfig updates the server's mTLS configuration.
 func (s *ServerSideService) SetTLSConfig(cfg *tls.Config) {
 	s.server.SetTLSConfig(cfg)

@@ -38,6 +38,7 @@ type ClientSideService struct {
 	hboneClient     *hbone.Client
 	router          *Router
 	svidProvider    outbound.WorkloadSVIDProvider
+	nodeProver      inbound.NodeProver
 	httpBridge      inbound.HTTPStreamBridge
 	telemetry       outbound.TelemetryProvider
 	defaultRetry    model.RetryConfig
@@ -98,6 +99,24 @@ func (s *ClientSideService) SetWorkloadSVIDProvider(p outbound.WorkloadSVIDProvi
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.svidProvider = p
+}
+
+// SetNodeProver makes the service prove this node to the receiving agent of each tunnel.
+func (s *ClientSideService) SetNodeProver(p inbound.NodeProver) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nodeProver = p
+}
+
+// nodeProof returns the source of proofs for the agent of destNodeID, or nil.
+func (s *ClientSideService) nodeProof(destNodeID string) hbone.NodeProof {
+	s.mu.RLock()
+	prover := s.nodeProver
+	s.mu.RUnlock()
+	if prover == nil {
+		return nil
+	}
+	return func() (string, error) { return prover.ProveNode(destNodeID) }
 }
 
 // SetNodeID configures the local node ID attached to outbound HBONE/HTTP metadata.
@@ -474,6 +493,7 @@ func (s *ClientSideService) tunnelWithRetries(
 			ServerID:       resolved.SPIFFEID,
 
 			CurrentTLSConfig: currentTLS,
+			NodeProof:        s.nodeProof(resolved.NodeID),
 		})
 		if err == nil {
 			defer release()

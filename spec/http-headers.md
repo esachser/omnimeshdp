@@ -57,7 +57,7 @@ flowchart LR
    - If the local dial fails, `hbone.Server` returns `502 Bad Gateway` immediately without attempting protocol sniffing.
 3. **HBONE Tunnel Header Addition (`x-omnimesh-source-node`)**:
    - Extend `internal/adapter/inbound/hbone/client.go` with `HeaderSourceNode = "x-omnimesh-source-node"`, populated from the calling node's `ControlPlane.NodeID` on the HBONE `CONNECT` request.
-   - `hbone.Server` reads `HeaderSourceNode` from the authenticated HBONE tunnel request (not from untrusted L7 payload headers) and populates `ConnectionMeta.SourceNodeID`. The tunnel is authenticated, but the header value is still the caller's claim: the receiver does not verify it yet (roadmap E04-10, see `authorization.md`).
+   - `hbone.Server` populates `ConnectionMeta.SourceNodeID` with the node that the calling agent proved with `x-omnimesh-node-proof` (roadmap E04-10, see `authorization.md`). `HeaderSourceNode` is only the caller's claim: it appears in the log of a refused tunnel, and is used as the node only when SPIRE is disabled.
 
 ---
 
@@ -341,7 +341,7 @@ To enforce zero-trust semantics across the mesh:
 | Metadata Field | Outbound Source of Truth | Inbound Source of Truth | Untrusted App Header Handling |
 |---|---|---|---|
 | `x-omnimesh-caller-identity` | Local `WorkloadSVIDProvider` SPIFFE ID (or PID identity fallback when SPIRE disabled) | **Authoritative**: mTLS peer X.509 cert URI (`r.TLS.PeerCertificates[0].URIs[0]`) from HBONE handshake; fallback to HBONE `CONNECT` header only if mTLS is disabled | **Always stripped** from incoming L7 request on Inbound before stamping; stripped on Outbound if `strip_untrusted_on_outbound: true` (default `true`). |
-| `x-omnimesh-source-node` | Local `AppConfig.ControlPlane.NodeID` | HBONE `CONNECT` tunnel header `x-omnimesh-source-node` | **Always stripped** on Inbound before stamping. |
+| `x-omnimesh-source-node` | Local `AppConfig.ControlPlane.NodeID` | Node proven by the HBONE `CONNECT` header `x-omnimesh-node-proof` | **Always stripped** on Inbound before stamping. |
 | `x-omnimesh-dest-node` | `ResolvedRoute.NodeID` | Local `AppConfig.ControlPlane.NodeID` | **Always stripped** on Inbound before stamping. |
 | `x-omnimesh-dest-service` | `<ResolvedRoute.Namespace>/<ResolvedRoute.ServiceName>` | `<NodeServiceInfo.Namespace>/<NodeServiceInfo.Name>` | **Always stripped** on Inbound before stamping. |
 | `x-omnimesh-node-service-id` | `ResolvedRoute.ServiceID` | Resolved `NodeServiceInfo.ID` | **Always stripped** on Inbound before stamping. |
