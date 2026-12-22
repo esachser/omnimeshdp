@@ -202,16 +202,16 @@ func (t *Tunnel) Close() error {
 type Client struct {
 	httpClient *http.Client
 	tlsClients *tlsClientCache
-	// keepExpired keeps a connection open when the certificate of the destination expires.
-	keepExpired atomic.Bool
-	telemetryMu sync.RWMutex
-	telemetry   outbound.TelemetryProvider
+	// disconnectExpired closes a connection when the certificate of the destination expires.
+	disconnectExpired atomic.Bool
+	telemetryMu       sync.RWMutex
+	telemetry         outbound.TelemetryProvider
 }
 
 // SetDisconnectExpired sets whether a connection is closed when the certificate of the
-// destination expires. It is by default.
+// destination expires. By default it stays open for its tunnels, but gets no new ones.
 func (c *Client) SetDisconnectExpired(disconnect bool) {
-	c.keepExpired.Store(!disconnect)
+	c.disconnectExpired.Store(disconnect)
 }
 
 // SetTelemetry configures the TelemetryProvider used for HBONE tunnel, mTLS, and trace propagation.
@@ -352,7 +352,7 @@ func (c *Client) newTLSClient(targetHost string, cfg *tls.Config, connected func
 			}
 			if certificates := tlsConn.ConnectionState().PeerCertificates; len(certificates) > 0 {
 				connected(certificates[0])
-				if !c.keepExpired.Load() {
+				if c.disconnectExpired.Load() {
 					expiring.watch(certificates[0])
 				}
 			}

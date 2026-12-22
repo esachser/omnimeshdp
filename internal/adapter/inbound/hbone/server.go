@@ -50,8 +50,8 @@ type Server struct {
 	// nodes checks which node calls, see callingNode.
 	nodes inbound.NodeVerifier
 
-	// keepExpired keeps a connection open when the certificate of the caller expires.
-	keepExpired bool
+	// disconnectExpired closes a connection when the certificate of the caller expires.
+	disconnectExpired bool
 }
 
 // NewServer creates a new HBONE server listening on the specified address.
@@ -288,11 +288,12 @@ func (s *Server) SetNodeVerifier(nodes inbound.NodeVerifier) {
 }
 
 // SetDisconnectExpired sets whether a connection is closed when the certificate of the
-// caller expires. It is by default. Call it before Serve.
+// caller expires. By default it stays open for its tunnels, but gets no new ones. Call it
+// before Serve.
 func (s *Server) SetDisconnectExpired(disconnect bool) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
-	s.keepExpired = !disconnect
+	s.disconnectExpired = disconnect
 }
 
 // callingNode returns the node that r comes from. With mTLS it is what the caller proved,
@@ -391,9 +392,9 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		s.httpServer.TLSConfig = instrumentedTLS
 		s.httpServer.Protocols = serverProtocols(true)
 		s.cfgMu.RLock()
-		keepExpired := s.keepExpired
+		disconnectExpired := s.disconnectExpired
 		s.cfgMu.RUnlock()
-		if !keepExpired {
+		if disconnectExpired {
 			ln = expiringListener{ln}
 		}
 		ln = tls.NewListener(ln, instrumentedTLS)

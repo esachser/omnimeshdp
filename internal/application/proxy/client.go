@@ -102,7 +102,7 @@ func (s *ClientSideService) SetWorkloadSVIDProvider(p outbound.WorkloadSVIDProvi
 }
 
 // SetDisconnectExpired sets whether a connection to another agent is closed when the
-// certificate of the destination expires. It is by default.
+// certificate of the destination expires. By default its open tunnels stay.
 func (s *ClientSideService) SetDisconnectExpired(disconnect bool) {
 	s.hboneClient.SetDisconnectExpired(disconnect)
 }

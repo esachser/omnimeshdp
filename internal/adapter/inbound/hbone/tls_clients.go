@@ -94,7 +94,7 @@ func (c *tlsClientCache) get(host, serverID string, config *tls.Config) (*http.C
 
 	entry, ok := c.entries[key]
 	if ok && !entry.replaceAt.IsZero() && !now.Before(entry.replaceAt) {
-		// The connection ends with the server's certificate. New tunnels get another one.
+		// New tunnels need a connection whose server certificate is still valid.
 		entry.client.CloseIdleConnections()
 		ok = false
 	}
@@ -109,13 +109,13 @@ func (c *tlsClientCache) get(host, serverID string, config *tls.Config) (*http.C
 
 // connected sets when tunnels stop to share the connection that the client of entry has
 // just opened. If leaf is due to be replaced already, the server has no newer one yet, and
-// more handshakes would not change that.
+// more handshakes would not change that until leaf expires.
 func (c *tlsClientCache) connected(entry *tlsClientEntry, leaf *x509.Certificate) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry.replaceAt = model.RenewCertificateAt(leaf.NotBefore, leaf.NotAfter)
 	if !c.now().Before(entry.replaceAt) {
-		entry.replaceAt = time.Time{}
+		entry.replaceAt = leaf.NotAfter
 	}
 }
 

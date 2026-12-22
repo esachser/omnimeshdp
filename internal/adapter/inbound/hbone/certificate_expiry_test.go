@@ -61,10 +61,10 @@ func echoTunnel(t *testing.T, client *hbone.Client, addr string, config *tls.Con
 	return conn
 }
 
-// The receiving agent cuts a caller when its certificate expires: its open tunnels end,
-// and it opens no others. With the setting off, open tunnels stay.
-func TestHBONEServer_ClosesConnectionOfExpiredCaller(t *testing.T) {
-	for name, disconnect := range map[string]bool{"default": true, "setting off": false} {
+// A caller whose certificate expired opens no new tunnels. Its open ones stay, unless the
+// setting closes them.
+func TestHBONEServer_ExpiredCaller(t *testing.T) {
+	for name, disconnect := range map[string]bool{"default": false, "setting on": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ca := newTestCA(t, "mesh CA")
@@ -73,8 +73,8 @@ func TestHBONEServer_ClosesConnectionOfExpiredCaller(t *testing.T) {
 			svid := createTestSPIFFEWorkloadSVID(t, ca.cert, ca.key, nodeID)
 			serverTLS := tlsconfig.MTLSServerConfig(svid, bundle, tlsconfig.AuthorizeMemberOf(spiffeid.RequireTrustDomainFromString("omnimesh.local")))
 			addr, _ := startNegativeServer(t, serverTLS, &recordingHBONEAuthorizer{allowCaller: ordersID}, func(s *hbone.Server) {
-				if !disconnect {
-					s.SetDisconnectExpired(false)
+				if disconnect {
+					s.SetDisconnectExpired(true)
 				}
 			})
 			config, expires := shortLived(t, ca, ordersID, 3*time.Second)
@@ -83,9 +83,6 @@ func TestHBONEServer_ClosesConnectionOfExpiredCaller(t *testing.T) {
 			time.Sleep(time.Until(expires) + 300*time.Millisecond)
 			if err := sendAndReceive(conn, "after"); (err != nil) != disconnect {
 				t.Errorf("echo after the certificate expired: error = %v, want closed = %v", err, disconnect)
-			}
-			if !disconnect {
-				return
 			}
 			if again, err := openAs(client, addr, config); err == nil {
 				_ = again.Close()
@@ -138,24 +135,27 @@ func (d *destinations) caller(t *testing.T) *tls.Config {
 	return config
 }
 
-// The calling agent cuts a destination in the same way.
-func TestHBONEClient_ClosesConnectionToExpiredDestination(t *testing.T) {
-	for name, disconnect := range map[string]bool{"default": true, "setting off": false} {
+// The calling agent treats a destination in the same way. Its certificate is in the last
+// quarter of its life from the start, as when SPIRE does not give the node a new one.
+func TestHBONEClient_ExpiredDestination(t *testing.T) {
+	for name, disconnect := range map[string]bool{"default": false, "setting on": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			d := newDestinations(t)
-			old, expires := d.certificate(t, 3*time.Second)
-			addr, config := d.start(t, func() *tls.Certificate { return old }), d.caller(t)
+			now := time.Now()
+			expires := now.Add(3 * time.Second).Truncate(time.Second)
+			old := d.ca.issue(t, certSpec{uris: []string{nodeID}, notBefore: now.Add(-time.Hour), notAfter: expires})
+			addr, config := d.start(t, func() *tls.Certificate { return &old }), d.caller(t)
 			client := hbone.NewClient()
-			if !disconnect {
-				client.SetDisconnectExpired(false)
+			if disconnect {
+				client.SetDisconnectExpired(true)
 			}
 			conn := echoTunnel(t, client, addr, config)
 			time.Sleep(time.Until(expires) + 300*time.Millisecond)
 			if err := sendAndReceive(conn, "after"); (err != nil) != disconnect {
 				t.Errorf("echo after the certificate expired: error = %v, want closed = %v", err, disconnect)
 			}
-			if again, err := openAs(client, addr, config); err == nil && disconnect {
+			if again, err := openAs(client, addr, config); err == nil {
 				_ = again.Close()
 				t.Error("a new tunnel opened to a destination whose certificate expired")
 			}
@@ -178,6 +178,7 @@ func TestHBONEClient_NewTunnelsUseTheNextCertificate(t *testing.T) {
 		return next
 	})
 	client, config := hbone.NewClient(), d.caller(t)
+	client.SetDisconnectExpired(true)
 	early := echoTunnel(t, client, addr, config)
 	time.Sleep(time.Until(late) + 100*time.Millisecond)
 	lateTunnel := echoTunnel(t, client, addr, config)

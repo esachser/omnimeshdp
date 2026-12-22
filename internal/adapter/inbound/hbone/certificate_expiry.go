@@ -15,9 +15,10 @@ import (
 
 // TLS checks the validity period of a certificate (RFC 5280 section 4.1.2.5) only in the
 // handshake, and HTTP/2 forbids to authenticate again on an open connection (RFC 9113
-// section 9.2.3). So each agent closes a connection when the certificate that the
-// other side showed expires. Applications then open a new one. This is what Teleport calls
-// disconnect_expired_cert, and it can be turned off with the setting of the same name.
+// section 9.2.3). So a connection may be open for longer than its certificates. The open
+// tunnels stay, but a new tunnel needs a connection whose certificates are valid. The setting
+// disconnect_expired_cert, which Teleport has too, also closes the connection with its open
+// tunnels when the certificate that the other side showed expires.
 
 // expiryCheckInterval is how often the time is compared with the end of the certificate.
 // A single long timer would not notice that the clock was changed or the machine slept.
@@ -111,12 +112,15 @@ func withCallerConn(ctx context.Context, conn net.Conn) context.Context {
 }
 
 // callerExpired reports whether the certificate of the caller of r expired. The first
-// request of a connection starts to watch it.
+// request of a connection starts to watch it, if such connections are closed.
 func callerExpired(r *http.Request) bool {
-	conn, _ := r.Context().Value(callerConnKey{}).(*expiringConn)
-	if conn == nil || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		return false
 	}
-	conn.watch(r.TLS.PeerCertificates[0])
-	return conn.closeIfExpired()
+	leaf := r.TLS.PeerCertificates[0]
+	if conn, _ := r.Context().Value(callerConnKey{}).(*expiringConn); conn != nil {
+		conn.watch(leaf)
+		conn.closeIfExpired()
+	}
+	return !time.Now().Before(leaf.NotAfter)
 }

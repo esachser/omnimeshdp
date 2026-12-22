@@ -543,12 +543,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		}
 		o.clientSideService.SetNodeProver(nodes)
 		o.serverSideService.SetNodeVerifier(nodes)
-		disconnect := o.config.Spire.DisconnectExpiredCert
-		o.clientSideService.SetDisconnectExpired(disconnect)
-		o.serverSideService.SetDisconnectExpired(disconnect)
-		if !disconnect {
-			log.Println("Warning: spire.disconnect_expired_cert is off, so connections stay open after the certificate of the other side expires")
-		}
+		o.clientSideService.SetDisconnectExpired(o.config.Spire.DisconnectExpiredCert)
+		o.serverSideService.SetDisconnectExpired(o.config.Spire.DisconnectExpiredCert)
 	}
 	if o.telemetry != nil {
 		o.serverSideService.SetTelemetry(o.telemetry)

@@ -38,9 +38,9 @@ type SpireConfig struct {
 	ServerSVID      string `json:"server_svid"`
 	TrustDomain     string `json:"trust_domain"`
 	Disabled        bool   `json:"disabled"`
-	// DisconnectExpiredCert closes a connection between agents when the certificate of the
-	// other side expires. Without it, a node that gets no new certificates keeps the
-	// connections that are open.
+	// DisconnectExpiredCert closes a connection between agents, with its open tunnels, when
+	// the certificate of the other side expires. By default the open tunnels stay, also those
+	// of a node that gets no new certificates.
 	DisconnectExpiredCert bool `json:"disconnect_expired_cert"`
 }
 
@@ -97,8 +97,6 @@ func DefaultConfig() *AppConfig {
 			SocketPath: "npipe:\\spire-agent\\public\\api",
 			ServerSVID: "spiffe://omnimesh.local/ns/omnimesh-system/sa/omnimeshcontrol",
 			Disabled:   false,
-
-			DisconnectExpiredCert: true,
 		},
 		Listeners: ListenersConfig{
 			InternalAddr: "127.0.0.1:15001",
