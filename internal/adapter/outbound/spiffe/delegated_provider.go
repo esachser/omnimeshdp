@@ -293,8 +293,8 @@ func (p *DelegatedWorkloadProvider) svidsByPID(ctx context.Context, pid uint64) 
 	}
 	recordSVIDMetrics(ctx, metrics, svids, previous)
 
-	// A certificate is replaced well before its end, so that open connections can be
-	// renewed in time (hbone/renewal.go).
+	// A certificate is replaced well before its end, so that new connections are not
+	// cut soon after they open (hbone/certificate_expiry.go).
 	cacheExpiry := expiresAt.Add(-cacheExpiryMargin)
 	for _, svid := range svids {
 		renewAt := model.RenewCertificateAt(svid.Certificates[0].NotBefore, svid.Certificates[0].NotAfter)

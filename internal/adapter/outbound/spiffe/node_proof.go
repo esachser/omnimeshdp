@@ -26,7 +26,8 @@ import (
 )
 
 const (
-	// nodeProofType is the "typ" of node proofs, so no other token is taken for one.
+	// nodeProofType is the "typ" of node proofs, so no other token is taken for one (RFC
+	// 8725 section 3.11).
 	nodeProofType = "omnimesh-node-proof+jwt"
 	// maxNodeProofSize is far more than a token with a few certificates needs.
 	maxNodeProofSize = 32 << 10
@@ -36,11 +37,12 @@ var (
 	_ outbound.NodeProofProvider = (*NodeProofs)(nil)
 	_ outbound.NodeProofProvider = (*SpiffeTLSProvider)(nil)
 
+	// nodeProofAlgorithms are the only ones accepted (RFC 8725 section 3.1).
 	nodeProofAlgorithms = []jose.SignatureAlgorithm{jose.ES256, jose.ES384, jose.RS256, jose.EdDSA}
 )
 
-// NodeProofs signs JWTs with the key of an X.509-SVID and puts its certificates into the
-// "x5c" header (RFC 7515), so the receiver needs only the trust bundle to check them.
+// NodeProofs signs JWTs (RFC 7519) with the key of an X.509-SVID and puts its certificates
+// into the "x5c" header (RFC 7515 section 4.1.6), so the receiver needs only the trust bundle to check them.
 // They are not JWT-SVIDs, which only the SPIRE server can sign.
 type NodeProofs struct {
 	svids   x509svid.Source

@@ -71,6 +71,10 @@ sudo INTERCEPTION_TYPE=iptables ./bin/omnimeshdp
 
 The proxy marks its own outbound sockets with `SO_MARK 0x10ed` (see `internal/adapter/sockmark`) and the rules skip that mark, preventing redirect loops. Rules are removed on shutdown and replaced on the next start if the process crashed.
 
+## Standards
+
+[spec/standards.md](spec/standards.md) lists the RFCs and other standards that the agent follows, and what is our own.
+
 ## License
 
 Omnimesh is free software: you can redistribute it and/or modify it under the terms of the

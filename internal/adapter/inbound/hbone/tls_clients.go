@@ -5,6 +5,7 @@ package hbone
 import (
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net/http"
 	"sync"
@@ -44,13 +45,17 @@ type tlsClientKey struct {
 type tlsClientEntry struct {
 	client   *http.Client
 	lastUsed time.Time
+	// replaceAt is when the server should have a newer certificate than the one it showed
+	// in the last handshake. Zero means that another handshake would not help.
+	replaceAt time.Time
 }
 
 // tlsClientCache keeps one HTTP client for each key and forgets unused ones. It is
 // safe for concurrent use.
 type tlsClientCache struct {
 	// newClient builds the client for a host. The configuration is the cache's own copy.
-	newClient func(host string, config *tls.Config) *http.Client
+	// The client calls connected with the server's certificate after each handshake.
+	newClient func(host string, config *tls.Config, connected func(*x509.Certificate)) *http.Client
 	now       func() time.Time
 
 	mu        sync.Mutex
@@ -58,7 +63,7 @@ type tlsClientCache struct {
 	lastSweep time.Time
 }
 
-func newTLSClientCache(newClient func(string, *tls.Config) *http.Client) *tlsClientCache {
+func newTLSClientCache(newClient func(string, *tls.Config, func(*x509.Certificate)) *http.Client) *tlsClientCache {
 	return &tlsClientCache{
 		newClient: newClient,
 		now:       time.Now,
@@ -88,12 +93,30 @@ func (c *tlsClientCache) get(host, serverID string, config *tls.Config) (*http.C
 	c.sweepLocked(now)
 
 	entry, ok := c.entries[key]
+	if ok && !entry.replaceAt.IsZero() && !now.Before(entry.replaceAt) {
+		// The connection ends with the server's certificate. New tunnels get another one.
+		entry.client.CloseIdleConnections()
+		ok = false
+	}
 	if !ok {
-		entry = &tlsClientEntry{client: c.newClient(host, connectionConfig(config, certificate, serverID))}
+		entry = &tlsClientEntry{}
+		entry.client = c.newClient(host, connectionConfig(config, certificate, serverID), func(leaf *x509.Certificate) { c.connected(entry, leaf) })
 		c.entries[key] = entry
 	}
 	entry.lastUsed = now
 	return entry.client, nil
+}
+
+// connected sets when tunnels stop to share the connection that the client of entry has
+// just opened. If leaf is due to be replaced already, the server has no newer one yet, and
+// more handshakes would not change that.
+func (c *tlsClientCache) connected(entry *tlsClientEntry, leaf *x509.Certificate) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry.replaceAt = model.RenewCertificateAt(leaf.NotBefore, leaf.NotAfter)
+	if !c.now().Before(entry.replaceAt) {
+		entry.replaceAt = time.Time{}
+	}
 }
 
 func (c *tlsClientCache) sweepLocked(now time.Time) {
@@ -145,8 +168,9 @@ func clientCertificate(config *tls.Config) (*tls.Certificate, error) {
 	return nil, nil
 }
 
-// requireServerID makes config ask for serverID by SNI and accept only a server
-// whose leaf certificate carries exactly that SPIFFE ID. It runs after the chain
+// requireServerID makes config ask for serverID by SNI (RFC 6066 section 3) and accept only
+// a server whose leaf certificate carries exactly that SPIFFE ID, as its only URI SAN
+// (X.509-SVID section 2). It runs after the chain
 // checks config already does.
 func requireServerID(config *tls.Config, serverID string) {
 	config.ServerName = model.ServiceSNI(serverID)

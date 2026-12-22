@@ -135,7 +135,7 @@ func countingBackend(t *testing.T) (port int, accepts *atomic.Int32) {
 func startNegativeServer(t *testing.T, serverTLS *tls.Config, authorizer interface {
 	AuthorizeConnection(context.Context, model.AuthzRequest) model.AuthzDecision
 	AuthorizeHTTP(context.Context, model.AuthzRequest) model.AuthzDecision
-}) (addr string, accepts *atomic.Int32) {
+}, configure ...func(*hbone.Server)) (addr string, accepts *atomic.Int32) {
 	t.Helper()
 	backendPort, accepts := countingBackend(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -152,6 +152,9 @@ func startNegativeServer(t *testing.T, serverTLS *tls.Config, authorizer interfa
 		{Namespace: "prod", Name: "payments", ID: "payments-1", Host: "127.0.0.1", Port: backendPort},
 	})
 	srv.SetAuthorizer(authorizer)
+	for _, set := range configure {
+		set(srv)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = srv.Serve(ctx, ln) }()

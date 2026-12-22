@@ -42,6 +42,12 @@ func (s *ServerSideService) SetNodeVerifier(nodes inbound.NodeVerifier) {
 	s.server.SetNodeVerifier(nodes)
 }
 
+// SetDisconnectExpired sets whether a connection is closed when the certificate of the
+// caller expires. It is by default.
+func (s *ServerSideService) SetDisconnectExpired(disconnect bool) {
+	s.server.SetDisconnectExpired(disconnect)
+}
+
 // SetTLSConfig updates the server's mTLS configuration.
 func (s *ServerSideService) SetTLSConfig(cfg *tls.Config) {
 	s.server.SetTLSConfig(cfg)

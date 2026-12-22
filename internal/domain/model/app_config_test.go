@@ -458,3 +458,33 @@ func TestSavedConfigLimit(t *testing.T) {
 		}
 	}
 }
+
+// Connections end with the certificate of the other side unless it is turned off.
+func TestLoadConfig_DisconnectExpiredCert(t *testing.T) {
+	tests := []struct {
+		name, file, env string
+		want            bool
+	}{
+		{"default", `{}`, "", true},
+		{"other SPIRE settings", `{"spire": {"trust_domain": "omnimesh.local"}}`, "", true},
+		{"file", `{"spire": {"disconnect_expired_cert": false}}`, "", false},
+		{"environment", `{}`, "false", false},
+		{"environment before file", `{"spire": {"disconnect_expired_cert": false}}`, "true", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("SPIRE_DISCONNECT_EXPIRED_CERT", tt.env)
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(tt.file), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := model.LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Spire.DisconnectExpiredCert; got != tt.want {
+				t.Errorf("DisconnectExpiredCert = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

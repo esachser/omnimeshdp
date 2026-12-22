@@ -28,7 +28,7 @@ func (fakeNodes) VerifyNode(proof string) (string, error) {
 	return "", domain.ErrInvalidNodeProof
 }
 
-func proofOf(node string) hbone.NodeProof {
+func proofOf(node string) func() (string, error) {
 	return func() (string, error) { return "proof of " + node, nil }
 }
 
@@ -62,7 +62,7 @@ func TestHBONEServer_ChecksCallingNode(t *testing.T) {
 	tests := []struct {
 		name     string
 		verify   bool
-		proof    hbone.NodeProof
+		proof    func() (string, error)
 		wantNode string
 		refused  bool
 	}{
@@ -81,8 +81,8 @@ func TestHBONEServer_ChecksCallingNode(t *testing.T) {
 			})
 			if tt.refused {
 				var status *domain.TunnelStatusError
-				if !errors.As(err, &status) || status.StatusCode != http.StatusUnauthorized {
-					t.Errorf("error = %v, want HTTP 401", err)
+				if !errors.As(err, &status) || status.StatusCode != http.StatusProxyAuthRequired {
+					t.Errorf("error = %v, want HTTP 407", err)
 				}
 				if n := authorizer.calls.Load(); n != 0 {
 					t.Errorf("policies were asked %d times for a refused tunnel", n)
@@ -100,57 +100,42 @@ func TestHBONEServer_ChecksCallingNode(t *testing.T) {
 	}
 }
 
-// All tunnels of a connection come from one node, and only that node renews it.
-func TestHBONEServer_ConnectionBelongsToOneNode(t *testing.T) {
+// The proof uses the authentication of HTTP proxies (RFC 9110 section 11.7).
+func TestHBONEServer_ProxyAuthentication(t *testing.T) {
 	addr, ca, _ := nodeServer(t, true)
 	config, _ := shortLived(t, ca, ordersID, time.Hour)
-	client := hbone.NewClient()
-	open := func(node string) (*hbone.Tunnel, error) {
-		return client.OpenTunnelWithOptions(context.Background(), hbone.TunnelOptions{
-			ConnectTimeout: 2 * time.Second, TargetHost: addr, RealDest: "10.0.0.5:8080", NodeServiceID: "payments-1",
-			TLSConfig: config, ServerID: nodeID, NodeProof: proofOf(node),
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	client := &http.Client{Transport: &http.Transport{Protocols: protocols, TLSClientConfig: config}, Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	for _, tt := range []struct {
+		header, value string
+		want          int
+	}{
+		{"Proxy-Authorization", "Bearer proof of node-1", http.StatusOK},
+		{"Proxy-Authorization", "bearer proof of node-1", http.StatusOK},
+		{"Proxy-Authorization", "Basic proof of node-1", http.StatusProxyAuthRequired},
+		{"Proxy-Authorization", "proof of node-1", http.StatusProxyAuthRequired},
+		{"Authorization", "Bearer proof of node-1", http.StatusProxyAuthRequired},
+	} {
+		t.Run(tt.header+": "+tt.value, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodConnect, "https://"+addr, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(hbone.HeaderNodeServiceID, "payments-1")
+			req.Header.Set(tt.header, tt.value)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tt.want {
+				t.Errorf("status %d, want %d", resp.StatusCode, tt.want)
+			}
+			if challenge := resp.Header.Get("Proxy-Authenticate"); (challenge == "Bearer") != (tt.want == http.StatusProxyAuthRequired) {
+				t.Errorf("Proxy-Authenticate = %q with status %d", challenge, resp.StatusCode)
+			}
 		})
 	}
-	tunnel, err := open("node-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tunnel.Close()
-	if again, err := open("node-2"); err == nil {
-		_ = again.Close()
-		t.Error("another node opened a tunnel on the connection of node-1")
-	}
-
-	victim := newRawAgent(t, addr, config)
-	victim.proof = "proof of node-1"
-	if got := victim.connect(t); got != http.StatusOK {
-		t.Fatalf("tunnel of node-1: status %d", got)
-	}
-	for _, tt := range []struct {
-		proof string
-		want  int
-	}{{"proof of node-2", http.StatusNotFound}, {"", http.StatusNotFound}, {"proof of node-1", http.StatusNoContent}} {
-		renewer := newRawAgent(t, addr, config)
-		renewer.proof = tt.proof
-		if got := renewer.renew(t, victim.secret); got != tt.want {
-			t.Errorf("renewal with %q: status %d, want %d", tt.proof, got, tt.want)
-		}
-	}
-}
-
-// connect opens a tunnel and returns the HTTP status.
-func (a *rawAgent) connect(t *testing.T) int {
-	t.Helper()
-	req, err := http.NewRequest(http.MethodConnect, "https://"+a.addr, http.NoBody)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set(hbone.HeaderNodeServiceID, "payments-1")
-	req.Header.Set(hbone.HeaderNodeProof, a.proof)
-	resp, err := a.client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	return resp.StatusCode
 }

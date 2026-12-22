@@ -101,6 +101,12 @@ func (s *ClientSideService) SetWorkloadSVIDProvider(p outbound.WorkloadSVIDProvi
 	s.svidProvider = p
 }
 
+// SetDisconnectExpired sets whether a connection to another agent is closed when the
+// certificate of the destination expires. It is by default.
+func (s *ClientSideService) SetDisconnectExpired(disconnect bool) {
+	s.hboneClient.SetDisconnectExpired(disconnect)
+}
+
 // SetNodeProver makes the service prove this node to the receiving agent of each tunnel.
 func (s *ClientSideService) SetNodeProver(p inbound.NodeProver) {
 	s.mu.Lock()
@@ -109,7 +115,7 @@ func (s *ClientSideService) SetNodeProver(p inbound.NodeProver) {
 }
 
 // nodeProof returns the source of proofs for the agent of destNodeID, or nil.
-func (s *ClientSideService) nodeProof(destNodeID string) hbone.NodeProof {
+func (s *ClientSideService) nodeProof(destNodeID string) func() (string, error) {
 	s.mu.RLock()
 	prover := s.nodeProver
 	s.mu.RUnlock()
@@ -218,7 +224,6 @@ func (s *ClientSideService) handleConnection(ctx context.Context, localConn net.
 
 	var identity string
 	var clientTLS *tls.Config
-	var currentTLS hbone.CurrentTLSConfig
 
 	if processor == nil {
 		log.Printf("No packet processor configured for caller %s; closing connection\n", peerAddr)
@@ -246,7 +251,6 @@ func (s *ClientSideService) handleConnection(ctx context.Context, localConn net.
 		}
 		clientTLS = tlsCfg
 		identity = spiffeID
-		currentTLS = currentTLSConfig(svidProv, pktInfo.PID, spiffeID)
 	} else {
 		identity, _ = processor.GetIdentityByPID(pktInfo.PID)
 	}
@@ -256,22 +260,7 @@ func (s *ClientSideService) handleConnection(ctx context.Context, localConn net.
 		return
 	}
 
-	_ = s.tunnelWithRetries(ctx, localConn, router, pktInfo.IP, pktInfo.Port, fallbackHost, nodeID, identity, clientTLS, currentTLS, defaultRetry, httpBridge, telemetry)
-}
-
-// currentTLSConfig returns the source of the present certificate of the process pid. It
-// fails once that process id belongs to a process with another identity.
-func currentTLSConfig(provider outbound.WorkloadSVIDProvider, pid uint64, identity string) hbone.CurrentTLSConfig {
-	return func(ctx context.Context) (*tls.Config, error) {
-		config, id, err := provider.GetClientTLSConfigByPID(ctx, pid)
-		if err != nil {
-			return nil, err
-		}
-		if id != identity {
-			return nil, fmt.Errorf("%w: process %d is now %s, not %s", domain.ErrSVIDNotFound, pid, id, identity)
-		}
-		return config, nil
-	}
+	_ = s.tunnelWithRetries(ctx, localConn, router, pktInfo.IP, pktInfo.Port, fallbackHost, nodeID, identity, clientTLS, defaultRetry, httpBridge, telemetry)
 }
 
 func (s *ClientSideService) singleTunnel(
@@ -346,7 +335,6 @@ func (s *ClientSideService) tunnelWithRetries(
 	sourceNodeID string,
 	identity string,
 	clientTLS *tls.Config,
-	currentTLS hbone.CurrentTLSConfig,
 	defaultRetry model.RetryConfig,
 	httpBridge inbound.HTTPStreamBridge,
 	telemetry outbound.TelemetryProvider,
@@ -491,9 +479,7 @@ func (s *ClientSideService) tunnelWithRetries(
 			Identity:       identity,
 			TLSConfig:      clientTLS,
 			ServerID:       resolved.SPIFFEID,
-
-			CurrentTLSConfig: currentTLS,
-			NodeProof:        s.nodeProof(resolved.NodeID),
+			NodeProof:      s.nodeProof(resolved.NodeID),
 		})
 		if err == nil {
 			defer release()

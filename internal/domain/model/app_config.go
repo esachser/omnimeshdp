@@ -38,6 +38,10 @@ type SpireConfig struct {
 	ServerSVID      string `json:"server_svid"`
 	TrustDomain     string `json:"trust_domain"`
 	Disabled        bool   `json:"disabled"`
+	// DisconnectExpiredCert closes a connection between agents when the certificate of the
+	// other side expires. Without it, a node that gets no new certificates keeps the
+	// connections that are open.
+	DisconnectExpiredCert bool `json:"disconnect_expired_cert"`
 }
 
 // ListenersConfig holds port/address configuration for local interception and mesh proxying.
@@ -93,6 +97,8 @@ func DefaultConfig() *AppConfig {
 			SocketPath: "npipe:\\spire-agent\\public\\api",
 			ServerSVID: "spiffe://omnimesh.local/ns/omnimesh-system/sa/omnimeshcontrol",
 			Disabled:   false,
+
+			DisconnectExpiredCert: true,
 		},
 		Listeners: ListenersConfig{
 			InternalAddr: "127.0.0.1:15001",
@@ -152,6 +158,7 @@ func LoadConfig(configPath string) (*AppConfig, error) {
 	if spireDisabled := os.Getenv("SPIRE_DISABLED"); spireDisabled != "" {
 		cfg.Spire.Disabled = strings.ToLower(spireDisabled) == "true" || spireDisabled == "1"
 	}
+	applyEnvBool("SPIRE_DISCONNECT_EXPIRED_CERT", &cfg.Spire.DisconnectExpiredCert)
 	if internalAddr := os.Getenv("INTERNAL_LISTEN_ADDR"); internalAddr != "" {
 		cfg.Listeners.InternalAddr = internalAddr
 	}
