@@ -38,6 +38,10 @@ type SpireConfig struct {
 	ServerSVID      string `json:"server_svid"`
 	TrustDomain     string `json:"trust_domain"`
 	Disabled        bool   `json:"disabled"`
+	// DisconnectExpiredCert closes a connection between agents, with its open tunnels, when
+	// the certificate of the other side expires. By default the open tunnels stay, also those
+	// of a node that gets no new certificates.
+	DisconnectExpiredCert bool `json:"disconnect_expired_cert"`
 }
 
 // ListenersConfig holds port/address configuration for local interception and mesh proxying.
@@ -152,6 +156,7 @@ func LoadConfig(configPath string) (*AppConfig, error) {
 	if spireDisabled := os.Getenv("SPIRE_DISABLED"); spireDisabled != "" {
 		cfg.Spire.Disabled = strings.ToLower(spireDisabled) == "true" || spireDisabled == "1"
 	}
+	applyEnvBool("SPIRE_DISCONNECT_EXPIRED_CERT", &cfg.Spire.DisconnectExpiredCert)
 	if internalAddr := os.Getenv("INTERNAL_LISTEN_ADDR"); internalAddr != "" {
 		cfg.Listeners.InternalAddr = internalAddr
 	}

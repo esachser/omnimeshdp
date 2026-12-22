@@ -5,6 +5,7 @@ package hbone
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"log"
@@ -32,8 +33,12 @@ const (
 	HeaderSourceIdentity = "x-omnimesh-source-identity"
 	// HeaderSourceNode carries the calling node ID across the HBONE CONNECT handshake.
 	HeaderSourceNode = "x-omnimesh-source-node"
-	// HeaderNodeProof carries the token that proves the calling node, with mTLS.
-	HeaderNodeProof = "x-omnimesh-node-proof"
+	// HeaderNodeProof carries the token that proves the calling node, with mTLS. It is
+	// the header in which the client of a CONNECT proxy authenticates itself (RFC 9110
+	// section 11.7.2).
+	HeaderNodeProof = "Proxy-Authorization"
+	// nodeProofScheme is the authentication scheme of HeaderNodeProof (RFC 6750).
+	nodeProofScheme = "Bearer"
 )
 
 // TunnelOptions configures an HBONE CONNECT tunnel attempt.
@@ -50,13 +55,9 @@ type TunnelOptions struct {
 	// ServerID is the SPIFFE ID the receiving agent must present: the destination
 	// service's own identity (RFC-0007). It is required with TLSConfig.
 	ServerID string
-	// CurrentTLSConfig returns TLSConfig again with the caller's present certificate.
-	// With it, the tunnel stays open when the certificate is replaced. Without it, the
-	// receiving agent closes the tunnel when the certificate in TLSConfig expires.
-	CurrentTLSConfig CurrentTLSConfig
 	// NodeProof returns a new proof of the calling node for the receiving agent, which
 	// refuses tunnels without one. It is used with TLSConfig.
-	NodeProof NodeProof
+	NodeProof func() (string, error)
 }
 
 // Tunnel represents an established HTTP/2 HBONE CONNECT tunnel (after HTTP 200 OK).
@@ -68,7 +69,6 @@ type Tunnel struct {
 	peerNode   string
 	metrics    outbound.MetricRecorder
 	closed     atomic.Bool
-	onClose    func() // may be nil
 }
 
 // Conn returns a net.Conn view over the established HBONE tunnel stream.
@@ -195,9 +195,6 @@ func (t *Tunnel) Close() error {
 	if t.cancel != nil {
 		t.cancel()
 	}
-	if t.onClose != nil {
-		t.onClose()
-	}
 	return err
 }
 
@@ -205,11 +202,16 @@ func (t *Tunnel) Close() error {
 type Client struct {
 	httpClient *http.Client
 	tlsClients *tlsClientCache
-	renewer    *connRenewer
-	// destinations has a *peerConn for each open *tls.Conn.
-	destinations sync.Map
-	telemetryMu  sync.RWMutex
-	telemetry    outbound.TelemetryProvider
+	// disconnectExpired closes a connection when the certificate of the destination expires.
+	disconnectExpired atomic.Bool
+	telemetryMu       sync.RWMutex
+	telemetry         outbound.TelemetryProvider
+}
+
+// SetDisconnectExpired sets whether a connection is closed when the certificate of the
+// destination expires. By default it stays open for its tunnels, but gets no new ones.
+func (c *Client) SetDisconnectExpired(disconnect bool) {
+	c.disconnectExpired.Store(disconnect)
 }
 
 // SetTelemetry configures the TelemetryProvider used for HBONE tunnel, mTLS, and trace propagation.
@@ -255,7 +257,6 @@ func NewClient() *Client {
 
 	c := &Client{}
 	c.tlsClients = newTLSClientCache(c.newTLSClient)
-	c.renewer = &connRenewer{renew: c.sendRenewal, conns: make(map[*tls.Conn]*renewedConn)}
 
 	transport := &http.Transport{
 		Protocols:         protos,
@@ -294,8 +295,9 @@ func (c *Client) getClient(targetHost, serverID string, tlsConfig *tls.Config) (
 	return client, "https://" + targetHost, nil
 }
 
-// newTLSClient builds an HTTP/2 client that connects to targetHost with cfg.
-func (c *Client) newTLSClient(targetHost string, cfg *tls.Config) *http.Client {
+// newTLSClient builds an HTTP/2 client that connects to targetHost with cfg. It calls
+// connected with the certificate of the server after each handshake.
+func (c *Client) newTLSClient(targetHost string, cfg *tls.Config, connected func(*x509.Certificate)) *http.Client {
 	protos := new(http.Protocols)
 	protos.SetHTTP2(true)
 
@@ -320,8 +322,8 @@ func (c *Client) newTLSClient(targetHost string, cfg *tls.Config) *http.Client {
 			}
 
 			trackedConn := wrapTrackedTransportConn(rawConn, targetHost, "egress", metrics)
-			var tlsConn *tls.Conn
-			tlsConn = tls.Client(&closeNotifier{Conn: trackedConn, onClose: func() { c.forgetDestination(tlsConn) }}, cfg)
+			expiring := &expiringConn{Conn: trackedConn}
+			tlsConn := tls.Client(expiring, cfg)
 
 			start := time.Now()
 			err = tlsConn.HandshakeContext(ctx)
@@ -348,7 +350,12 @@ func (c *Client) newTLSClient(targetHost string, cfg *tls.Config) *http.Client {
 				_ = tlsConn.Close()
 				return nil, err
 			}
-			c.watchDestination(tlsConn)
+			if certificates := tlsConn.ConnectionState().PeerCertificates; len(certificates) > 0 {
+				connected(certificates[0])
+				if c.disconnectExpired.Load() {
+					expiring.watch(certificates[0])
+				}
+			}
 			return tlsConn, nil
 		},
 		ForceAttemptHTTP2: true,
@@ -407,13 +414,9 @@ func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) 
 	pr, pw := io.Pipe()
 
 	reqCtx, cancelReq := context.WithCancel(ctx)
-	var usedConn atomic.Pointer[tls.Conn] // the connection that carries the tunnel
 	reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		if conn, ok := info.Conn.(*tls.Conn); ok {
-			usedConn.Store(conn)
-			if destination := c.destination(conn); destination != nil {
-				destination.closeIfExpired() // the timer may be late
-			}
+		if conn := expiringConnOf(info.Conn); conn != nil {
+			conn.closeIfExpired()
 		}
 	}})
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodConnect, reqURL, pr)
@@ -438,7 +441,7 @@ func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) 
 			cancelReq()
 			return nil, fmt.Errorf("%w: %w", domain.ErrTunnelFailed, err)
 		}
-		req.Header.Set(HeaderNodeProof, proof)
+		req.Header.Set(HeaderNodeProof, nodeProofScheme+" "+proof)
 	}
 	if opts.Identity != "" {
 		req.Header.Set(HeaderCallerIdentity, opts.Identity)
@@ -547,17 +550,6 @@ func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) 
 		peerNode:   peerNode,
 		metrics:    metrics,
 	}
-	if conn := usedConn.Load(); conn != nil && opts.CurrentTLSConfig != nil {
-		certificate, err := clientCertificate(opts.TLSConfig)
-		if err == nil {
-			err = c.renewer.add(conn, c.destination(conn), tunnel, opts.TargetHost, opts.ServerID, certificate, renewalSource{config: opts.CurrentTLSConfig, proof: opts.NodeProof})
-		}
-		if err != nil {
-			log.Printf("The HBONE tunnel to %s ends when the certificate of %q or of the destination expires, because it cannot be renewed: %v\n", opts.TargetHost, opts.Identity, err)
-		} else {
-			tunnel.onClose = func() { c.renewer.remove(conn, tunnel) }
-		}
-	}
 	return tunnel, nil
 }
 
@@ -658,6 +650,8 @@ func streamStatusResult(statusCode int) string {
 	switch statusCode {
 	case http.StatusForbidden:
 		return "forbidden"
+	case http.StatusProxyAuthRequired:
+		return "unauthorized"
 	case http.StatusBadGateway:
 		return "bad_gateway"
 	default:

@@ -51,7 +51,7 @@ const (
 	NodeProofClockSkew = time.Minute
 )
 
-// NodeProofAudience returns the audience of the proofs that callers send to the agent of
+// NodeProofAudience returns the audience (RFC 7519 section 4.1.3) of the proofs that callers send to the agent of
 // nodeID, so a proof sent to one node is of no use at another.
 func NodeProofAudience(nodeID string) string {
 	return "omnimesh:tunnel:" + nodeID

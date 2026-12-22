@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 )
@@ -16,7 +17,7 @@ func testConfig(certificate string) *tls.Config {
 }
 
 func newTestCache() *tlsClientCache {
-	return newTLSClientCache(func(string, *tls.Config) *http.Client {
+	return newTLSClientCache(func(string, *tls.Config, func(*x509.Certificate)) *http.Client {
 		return &http.Client{Transport: &http.Transport{}}
 	})
 }
@@ -101,3 +102,44 @@ func TestTLSClientCache_ForgetsUnusedClients(t *testing.T) {
 		t.Errorf("the cache has %d clients, want 1", got)
 	}
 }
+
+// Tunnels move to a new connection once the server should have a newer certificate. When
+// it has none yet, they stay, instead of making a handshake for each tunnel.
+func TestTLSClientCache_ReplacesConnectionBeforeCertificateEnds(t *testing.T) {
+	start := time.Now()
+	now := start
+	leaf := &x509.Certificate{NotBefore: start, NotAfter: start.Add(4 * time.Minute)} // to be replaced after 3 minutes
+	handshakes := 0
+	cache := newTLSClientCache(func(_ string, _ *tls.Config, connected func(*x509.Certificate)) *http.Client {
+		handshakes++
+		return &http.Client{Transport: handshake(func() { connected(leaf) })}
+	})
+	cache.now = func() time.Time { return now }
+	for _, tt := range []struct {
+		after          time.Duration
+		wantHandshakes int
+	}{{0, 1}, {170 * time.Second, 1}, {190 * time.Second, 2}, {200 * time.Second, 2}, {230 * time.Second, 2}} {
+		now = start.Add(tt.after)
+		client, err := cache.get("host-1", "", testConfig("a"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = client.Transport.RoundTrip(nil)
+		if handshakes != tt.wantHandshakes {
+			t.Errorf("after %v: %d handshakes, want %d", tt.after, handshakes, tt.wantHandshakes)
+		}
+	}
+}
+
+// handshake is a transport that reports one handshake, with the first request.
+func handshake(report func()) http.RoundTripper {
+	var once sync.Once
+	return roundTripper(func(*http.Request) (*http.Response, error) {
+		once.Do(report)
+		return nil, errors.New("no server")
+	})
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

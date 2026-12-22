@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"github.com/esachser/omnimeshdp/internal/adapter/sockmark"
-	"github.com/esachser/omnimeshdp/internal/domain"
 	"github.com/esachser/omnimeshdp/internal/domain/model"
 	"github.com/esachser/omnimeshdp/internal/port/inbound"
 	"github.com/esachser/omnimeshdp/internal/port/outbound"
@@ -52,10 +50,8 @@ type Server struct {
 	// nodes checks which node calls, see callingNode.
 	nodes inbound.NodeVerifier
 
-	// callerConns has the open connections, renewable those that can be renewed by
-	// their secret. See renewal.go.
-	callerConns sync.Map // net.Conn -> *callerConn
-	renewable   sync.Map // string -> *callerConn
+	// disconnectExpired closes a connection when the certificate of the caller expires.
+	disconnectExpired bool
 }
 
 // NewServer creates a new HBONE server listening on the specified address.
@@ -78,7 +74,7 @@ func NewServer(addr string, tlsConfig ...*tls.Config) *Server {
 		Protocols:   serverProtocols(s.tlsConfig != nil),
 		TLSConfig:   s.tlsConfig,
 		ConnState:   s.onConnState,
-		ConnContext: s.trackConn,
+		ConnContext: withCallerConn,
 	}
 
 	return s
@@ -123,7 +119,6 @@ func (s *Server) onConnState(conn net.Conn, state http.ConnState) {
 			)
 		}
 	case http.StateClosed, http.StateHijacked:
-		s.forgetConn(conn)
 		pendingKey := conn
 		if tc, ok := conn.(*tls.Conn); ok {
 			pendingKey = tc.NetConn()
@@ -292,6 +287,15 @@ func (s *Server) SetNodeVerifier(nodes inbound.NodeVerifier) {
 	s.nodes = nodes
 }
 
+// SetDisconnectExpired sets whether a connection is closed when the certificate of the
+// caller expires. By default it stays open for its tunnels, but gets no new ones. Call it
+// before Serve.
+func (s *Server) SetDisconnectExpired(disconnect bool) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	s.disconnectExpired = disconnect
+}
+
 // callingNode returns the node that r comes from. With mTLS it is what the caller proved,
 // or "" when the server has no verifier. Without mTLS nothing about a caller is verified,
 // so it is what the caller says.
@@ -305,7 +309,11 @@ func (s *Server) callingNode(r *http.Request) (string, error) {
 	if nodes == nil {
 		return "", nil
 	}
-	return nodes.VerifyNode(r.Header.Get(HeaderNodeProof))
+	scheme, proof, _ := strings.Cut(r.Header.Get(HeaderNodeProof), " ")
+	if !strings.EqualFold(scheme, nodeProofScheme) {
+		proof = ""
+	}
+	return nodes.VerifyNode(proof)
 }
 
 func (s *Server) serviceCertificates() inbound.ServiceCertificateResolver {
@@ -383,6 +391,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		instrumentedTLS := s.wrapTLSConfigForMetrics(s.tlsConfig)
 		s.httpServer.TLSConfig = instrumentedTLS
 		s.httpServer.Protocols = serverProtocols(true)
+		s.cfgMu.RLock()
+		disconnectExpired := s.disconnectExpired
+		s.cfgMu.RUnlock()
+		if disconnectExpired {
+			ln = expiringListener{ln}
+		}
 		ln = tls.NewListener(ln, instrumentedTLS)
 	}
 
@@ -514,12 +528,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	metrics, tracer := s.telemetryRecorders()
 	connStart := time.Now()
 
-	if !s.callerValid(r) {
+	if callerExpired(r) {
 		http.Error(w, "The certificate of the caller expired", http.StatusUnauthorized)
-		return
-	}
-	if r.Method == http.MethodPost && r.URL.Path == renewalPath {
-		s.serveRenewal(w, r)
 		return
 	}
 
@@ -539,11 +549,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	nodeServiceID := r.Header.Get(HeaderNodeServiceID)
 	realDest := r.Header.Get(HeaderRealDest)
 	sourceNodeID, err := s.callingNode(r)
-	if err == nil && sourceNodeID != "" {
-		if caller, ok := r.Context().Value(callerConnKey{}).(*peerConn); ok && !caller.belongsTo(sourceNodeID) {
-			err = fmt.Errorf("%w: another node opened this connection", domain.ErrInvalidNodeProof)
-		}
-	}
 	if err != nil {
 		if metrics != nil {
 			metrics.AddCounter(r.Context(), outbound.MetricHBONEStreamsTotal, 1,
@@ -554,7 +559,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			)
 		}
 		log.Printf("Proxy HBONE server refused a tunnel from %s, which says it is node %q: %v\n", r.RemoteAddr, r.Header.Get(HeaderSourceNode), err)
-		http.Error(w, "The calling node is not proven", http.StatusUnauthorized)
+		// RFC 9110 section 15.5.8 requires the header in a 407 response.
+		w.Header().Set("Proxy-Authenticate", nodeProofScheme)
+		http.Error(w, "The calling node is not proven", http.StatusProxyAuthRequired)
 		return
 	}
 
@@ -581,7 +588,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The connection verified one service's identity; it may only reach that service.
+	// The connection verified one service's identity; it may only reach that service (RFC
+	// 9110 section 15.5.20).
 	if s.serviceCertificates() != nil && r.TLS != nil {
 		verified, _ := s.sniServices.Load(r.TLS.ServerName)
 		if verified != resolvedSvc.Namespace+"/"+resolvedSvc.Name {

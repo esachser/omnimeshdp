@@ -543,6 +543,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		}
 		o.clientSideService.SetNodeProver(nodes)
 		o.serverSideService.SetNodeVerifier(nodes)
+		o.clientSideService.SetDisconnectExpired(o.config.Spire.DisconnectExpiredCert)
+		o.serverSideService.SetDisconnectExpired(o.config.Spire.DisconnectExpiredCert)
 	}
 	if o.telemetry != nil {
 		o.serverSideService.SetTelemetry(o.telemetry)
