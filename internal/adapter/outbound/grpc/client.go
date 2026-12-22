@@ -15,8 +15,10 @@ import (
 	"github.com/esachser/omnimeshdp/internal/domain/model"
 	"github.com/esachser/omnimeshdp/internal/port/outbound"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 var _ outbound.ControlPlaneClient = (*Client)(nil)
@@ -131,7 +133,8 @@ func (c *Client) RegisterAndGetSnapshot(ctx context.Context, reg *model.NodeRegi
 	c.sendMu.Lock()
 	err := stream.Send(initReq)
 	c.sendMu.Unlock()
-	if err != nil {
+	// io.EOF means that the control plane ended the stream. Recv below says why.
+	if err != nil && err != io.EOF {
 		return nil, fmt.Errorf("failed to send RegisterNode request: %w", err)
 	}
 	log.Println("Sent initial RegisterNode request to Control Plane.")
@@ -139,7 +142,7 @@ func (c *Client) RegisterAndGetSnapshot(ctx context.Context, reg *model.NodeRegi
 	for {
 		resp, err := stream.Recv()
 		if err != nil {
-			return nil, fmt.Errorf("failed to receive initial ScopeSnapshot: %w", err)
+			return nil, fmt.Errorf("failed to receive initial ScopeSnapshot: %w", asRefusal(err))
 		}
 		if err := c.countMessage(resp.Version); err != nil {
 			return nil, err
@@ -155,6 +158,17 @@ func (c *Client) RegisterAndGetSnapshot(ctx context.Context, reg *model.NodeRegi
 		default:
 			return nil, fmt.Errorf("unexpected initial message from Control Plane: %T", resp.Payload)
 		}
+	}
+}
+
+// asRefusal marks the errors with which the control plane says that it does not accept
+// this node. Others, such as Internal when its storage is down, can solve themselves.
+func asRefusal(err error) error {
+	switch status.Code(err) {
+	case codes.PermissionDenied, codes.Unauthenticated, codes.InvalidArgument:
+		return fmt.Errorf("%w: %w", domain.ErrControlPlaneRefused, err)
+	default:
+		return err
 	}
 }
 

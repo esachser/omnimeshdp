@@ -13,6 +13,8 @@ import (
 	"github.com/esachser/omnimeshdp/internal/domain"
 	"github.com/esachser/omnimeshdp/internal/domain/model"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // fakeControlPlane sends the messages with the given versions to every agent that
@@ -20,6 +22,7 @@ import (
 type fakeControlPlane struct {
 	omnimeshv1.UnimplementedAgentServiceServer
 	versions []uint64 // the first one is the snapshot
+	refusal  error    // answers a registration, if set
 	received chan *omnimeshv1.AgentStreamRequest
 }
 
@@ -29,6 +32,9 @@ func (f *fakeControlPlane) AgentStream(stream omnimeshv1.AgentService_AgentStrea
 		return err
 	}
 	f.received <- reg
+	if f.refusal != nil {
+		return f.refusal
+	}
 	for i, version := range f.versions {
 		msg := &omnimeshv1.AgentStreamResponse{Version: version}
 		if i == 0 {
@@ -175,5 +181,43 @@ func TestClient_OlderControlPlane(t *testing.T) {
 	}
 	if msg := cp.next(t); msg.GetHealthReport() == nil {
 		t.Errorf("the older control plane received %v, want only the health report", msg)
+	}
+}
+
+// Only an answer that says that the node is not accepted is a refusal. After other
+// errors the agent may work with its saved configuration.
+func TestClient_Refusal(t *testing.T) {
+	tests := []struct {
+		code codes.Code
+		want bool
+	}{
+		{codes.PermissionDenied, true},
+		{codes.Unauthenticated, true},
+		{codes.InvalidArgument, true},
+		{codes.Internal, false}, // its storage does not answer
+		{codes.Unavailable, false},
+		{codes.Aborted, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.code.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cp, client := startFakeControlPlane(t)
+			cp.refusal = status.Error(tt.code, "register node")
+			if err := client.Connect(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, err := client.RegisterAndGetSnapshot(ctx, &model.NodeRegistration{NodeID: "node-a"})
+			if err == nil || errors.Is(err, domain.ErrControlPlaneRefused) != tt.want {
+				t.Errorf("RegisterAndGetSnapshot() error = %v, want a refusal: %v", err, tt.want)
+			}
+		})
+	}
+
+	// Nobody listens at all.
+	_, client := startFakeControlPlane(t)
+	client.addr = "127.0.0.1:1"
+	if err := client.Connect(context.Background()); err == nil || errors.Is(err, domain.ErrControlPlaneRefused) {
+		t.Errorf("Connect() error = %v, want one that is not a refusal", err)
 	}
 }

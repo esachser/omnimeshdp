@@ -82,6 +82,14 @@ var (
 	// ErrConfigMissed means that a message from the control plane never arrived, so the
 	// configuration may be incomplete until a new snapshot is received.
 	ErrConfigMissed = errors.New("a configuration message from the control plane is missing")
+	// ErrControlPlaneRefused means that the control plane answered and does not accept
+	// this node. Being unreachable, or having a problem of its own, is not a refusal.
+	ErrControlPlaneRefused = errors.New("the control plane refuses this node")
+	// ErrNoSavedConfig means that no configuration was saved yet.
+	ErrNoSavedConfig = errors.New("no saved configuration")
+	// ErrSavedConfigUnusable means that there is a saved configuration that must not be
+	// used, for example because it is too old or others could have changed it.
+	ErrSavedConfigUnusable = errors.New("the saved configuration cannot be used")
 
 	// HTTP L7 inspection/injection errors per spec/http-headers.md
 	ErrInvalidHTTPConfig = errors.New("invalid HTTP L7 configuration")

@@ -74,6 +74,10 @@ func (a *ControlPlaneAgent) announcePending(ctx context.Context) {
 	defer a.announceMu.Unlock()
 
 	a.mu.Lock()
+	if a.offline {
+		a.mu.Unlock()
+		return // the next registration carries new proofs
+	}
 	var services []model.NodeServiceInfo
 	for _, svc := range a.lastServices {
 		if _, ok := a.pending[svc.Key()]; ok {
