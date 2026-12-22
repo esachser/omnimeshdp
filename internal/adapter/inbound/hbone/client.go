@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,6 +48,10 @@ type TunnelOptions struct {
 	// ServerID is the SPIFFE ID the receiving agent must present: the destination
 	// service's own identity (RFC-0007). It is required with TLSConfig.
 	ServerID string
+	// CurrentTLSConfig returns TLSConfig again with the caller's present certificate.
+	// With it, the tunnel stays open when the certificate is replaced. Without it, the
+	// receiving agent closes the tunnel when the certificate in TLSConfig expires.
+	CurrentTLSConfig CurrentTLSConfig
 }
 
 // Tunnel represents an established HTTP/2 HBONE CONNECT tunnel (after HTTP 200 OK).
@@ -58,6 +63,7 @@ type Tunnel struct {
 	peerNode   string
 	metrics    outbound.MetricRecorder
 	closed     atomic.Bool
+	onClose    func() // may be nil
 }
 
 // Conn returns a net.Conn view over the established HBONE tunnel stream.
@@ -184,6 +190,9 @@ func (t *Tunnel) Close() error {
 	if t.cancel != nil {
 		t.cancel()
 	}
+	if t.onClose != nil {
+		t.onClose()
+	}
 	return err
 }
 
@@ -191,6 +200,7 @@ func (t *Tunnel) Close() error {
 type Client struct {
 	httpClient  *http.Client
 	tlsClients  *tlsClientCache
+	renewer     *connRenewer
 	telemetryMu sync.RWMutex
 	telemetry   outbound.TelemetryProvider
 }
@@ -238,6 +248,7 @@ func NewClient() *Client {
 
 	c := &Client{}
 	c.tlsClients = newTLSClientCache(c.newTLSClient)
+	c.renewer = &connRenewer{renew: c.sendRenewal, conns: make(map[*tls.Conn]*renewedConn)}
 
 	transport := &http.Transport{
 		Protocols:         protos,
@@ -387,6 +398,12 @@ func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) 
 	pr, pw := io.Pipe()
 
 	reqCtx, cancelReq := context.WithCancel(ctx)
+	var usedConn atomic.Pointer[tls.Conn] // the connection that carries the tunnel
+	reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		if conn, ok := info.Conn.(*tls.Conn); ok {
+			usedConn.Store(conn)
+		}
+	}})
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodConnect, reqURL, pr)
 	if err != nil {
 		_ = pw.Close()
@@ -501,14 +518,26 @@ func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) 
 
 	log.Printf("HBONE tunnel established to %s (destination %s, nodeServiceID %q, identity %q)\n", opts.TargetHost, opts.RealDest, opts.NodeServiceID, opts.Identity)
 
-	return &Tunnel{
+	tunnel := &Tunnel{
 		pw:         pw,
 		body:       resp.Body,
 		cancel:     cancelReq,
 		targetHost: opts.TargetHost,
 		peerNode:   peerNode,
 		metrics:    metrics,
-	}, nil
+	}
+	if conn := usedConn.Load(); conn != nil && opts.CurrentTLSConfig != nil {
+		certificate, err := clientCertificate(opts.TLSConfig)
+		if err == nil {
+			err = c.renewer.add(conn, tunnel, opts.TargetHost, opts.ServerID, certificate, opts.CurrentTLSConfig)
+		}
+		if err != nil {
+			log.Printf("The HBONE tunnel to %s ends when the certificate of %q expires, because it cannot be renewed: %v\n", opts.TargetHost, opts.Identity, err)
+		} else {
+			tunnel.onClose = func() { c.renewer.remove(conn, tunnel) }
+		}
+	}
+	return tunnel, nil
 }
 
 // TunnelToService creates an HBONE CONNECT tunnel to targetHost, carrying both the intercepted realDest
