@@ -49,10 +49,10 @@ flowchart LR
 ### 3.1 Control Path (Slow Path)
 
 - All `ApplySnapshot`, `ApplyUpdate`, and local node metadata updates are serialized using `updateMu`.
-- Updates are applied to a mutable working copy of the raw state (`services`, `routes`, `trafficPolicies`, `endpointHealth`, `nodes`, `targetAddresses`, `namespaces`).
+- Updates are applied to a mutable working copy of the raw state (`services`, `routes`, `trafficPolicies`, `endpointHealth`, `nodes`, `targetAddresses`, `namespaces`, `blockedNodes`).
 - Before publishing, the router **pre-compiles** an immutable `compiledServicePlan` for every known service IP (`MeshAddr`):
   1. **Endpoint Identity & Deduplication**: Each candidate endpoint has a canonical `EndpointKey` uniquely identifying `(NodeID, RouteName, Addr)`.
-  2. **Health Filtering**: Endpoints whose Control Plane `EndpointHealthInfo.Status` is `UNHEALTHY` or `DRAINING` are excluded from the compiled active pool. Endpoints with `HEALTHY` or `UNSPECIFIED` status remain eligible.
+  2. **Health Filtering**: Endpoints whose Control Plane `EndpointHealthInfo.Status` is `UNHEALTHY` or `DRAINING` are excluded from the compiled active pool. Endpoints with `HEALTHY` or `UNSPECIFIED` status remain eligible. Endpoints on a node that an operator blocked are excluded too (`spec/authorization.md` §6.4).
   3. **Target Host Pre-Resolution**: For each endpoint, the effective HBONE `TargetHost` is resolved once at compile time:
      - If `endpoint.TargetAddress != ""` and `endpoint.TargetAddress != localTargetAddress`, `TargetHost = endpoint.TargetAddress`.
      - Otherwise, `TargetHost = endpoint.Addr`.
@@ -81,7 +81,7 @@ Given an intercepted connection targeting `(destIP, destPort)` and an optional s
 2. If no service matches `destIP`:
    - If a legacy/explicit fallback `defaultTargetHost` is configured and non-empty, preserve fallback behavior (`TargetHost = defaultTargetHost`, `RealDest = destIP:destPort`, no retries). The tunnel then carries no service id, so a receiving agent refuses it; the fallback only works with a peer that predates this rule.
    - Otherwise, return `ErrNoRoute`.
-3. If the service exists but has zero eligible (non-`UNHEALTHY`, non-`DRAINING`) endpoints, return `ErrNoHealthyEndpoints`.
+3. If the service exists but has zero eligible (non-`UNHEALTHY`, non-`DRAINING`, not on a blocked node) endpoints, return `ErrNoHealthyEndpoints`.
 
 ### 4.2 Rule Evaluation vs. Default Behavior
 
@@ -169,6 +169,7 @@ A `502 Bad Gateway` returned by a peer agent during the HBONE `CONNECT` handshak
 | HTTP `200 OK` | Tunnel established | Proceed to stream `localConn`. **Never retry** errors occurring *after* `200 OK` (bytes already in flight). |
 | HTTP `502 Bad Gateway` | **Wrong routing choice** | **Always retryable** (up to retry budget) against a different endpoint. Does not mark endpoint unhealthy. |
 | Dial / transport failure to peer agent before response (e.g., TCP refused, reset, handshake timeout) | Connection failure | Retryable against a different endpoint if `RetryPolicyInfo.RetryConditions` includes `RETRY_CONDITION_CONNECTION_FAILURE`, written `connection-failure` in a policy (or by default if configured for connect failures); never retried if `ctx` is canceled. |
+| The chosen node is blocked, before or while the tunnel opens (`ErrNodeBlocked`) | Wrong routing choice | **Always retryable** (up to retry budget) against an endpoint on another node. |
 | HTTP `400 Bad Request`, `401`, `403 Forbidden`, `405` | Permanent / policy error | **Not retryable**. Fail immediately and close `localConn`. |
 | Caller context canceled (`ctx.Err() != nil`) | Aborted | **Not retryable**. Stop immediately. |
 

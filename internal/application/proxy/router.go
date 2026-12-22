@@ -66,6 +66,7 @@ type routeConfig struct {
 	nodes           map[string]*omnimeshv1.NodeEndpointInfo       // key: nodeID -> endpoint metadata
 	targetAddresses map[string]string                             // key: target name -> targetAddress
 	namespaces      map[string]*omnimeshv1.NamespaceInfo          // key: namespace name
+	blockedNodes    map[string]struct{}                           // key: node id
 }
 
 func newRouteConfig() *routeConfig {
@@ -77,6 +78,7 @@ func newRouteConfig() *routeConfig {
 		nodes:           make(map[string]*omnimeshv1.NodeEndpointInfo),
 		targetAddresses: make(map[string]string),
 		namespaces:      make(map[string]*omnimeshv1.NamespaceInfo),
+		blockedNodes:    make(map[string]struct{}),
 	}
 }
 
@@ -106,6 +108,7 @@ func (c *routeConfig) clone() *routeConfig {
 	for k, v := range c.namespaces {
 		cp.namespaces[k] = v
 	}
+	maps.Copy(cp.blockedNodes, c.blockedNodes)
 	return cp
 }
 
@@ -589,6 +592,9 @@ func (r *Router) ApplySnapshot(snapshot *omnimeshv1.ScopeSnapshot) {
 			workingCopy.namespaces[key] = ns
 		}
 	}
+	for _, id := range snapshot.BlockedNodes {
+		workingCopy.blockedNodes[id] = struct{}{}
+	}
 
 	r.config = workingCopy
 	r.publishLocked()
@@ -597,9 +603,9 @@ func (r *Router) ApplySnapshot(snapshot *omnimeshv1.ScopeSnapshot) {
 		len(snapshot.Services), len(snapshot.Routes), len(snapshot.TrafficPolicies), len(snapshot.EndpointHealth), len(snapshot.Namespaces))
 }
 
-// Config returns the services, routes, traffic policies and namespaces in use, in a
-// fixed order. Applying it to a new router gives the same routing. The messages in it
-// are shared and must not be changed. Endpoint health is not included.
+// Config returns the services, routes, traffic policies, namespaces and blocked nodes in
+// use, in a fixed order. Applying it to a new router gives the same routing. The messages
+// in it are shared and must not be changed. Endpoint health is not included.
 func (r *Router) Config() *omnimeshv1.ScopeSnapshot {
 	r.updateMu.Lock()
 	defer r.updateMu.Unlock()
@@ -608,7 +614,8 @@ func (r *Router) Config() *omnimeshv1.ScopeSnapshot {
 		TrafficPolicies: sortedValues(r.config.trafficPolicies, func(a, b policyKey) int {
 			return cmp.Or(cmp.Compare(a.namespace, b.namespace), cmp.Compare(a.name, b.name))
 		}),
-		Namespaces: sortedValues(r.config.namespaces, strings.Compare),
+		Namespaces:   sortedValues(r.config.namespaces, strings.Compare),
+		BlockedNodes: slices.Sorted(maps.Keys(r.config.blockedNodes)),
 	}
 	services := slices.SortedFunc(maps.Keys(r.config.routes), func(a, b serviceKey) int {
 		return cmp.Or(cmp.Compare(a.namespace, b.namespace), cmp.Compare(a.name, b.name))
@@ -662,6 +669,9 @@ func (r *Router) ApplyUpdate(update *omnimeshv1.ScopeUpdate) {
 				delete(workingCopy.namespaces, key)
 			}
 		}
+		for _, id := range update.BlockedNodes {
+			delete(workingCopy.blockedNodes, id)
+		}
 	default: // ADD or MODIFY
 		for _, svc := range update.Services {
 			workingCopy.addService(svc)
@@ -679,6 +689,9 @@ func (r *Router) ApplyUpdate(update *omnimeshv1.ScopeUpdate) {
 			if key := namespaceKey(ns); key != "" {
 				workingCopy.namespaces[key] = ns
 			}
+		}
+		for _, id := range update.BlockedNodes {
+			workingCopy.blockedNodes[id] = struct{}{}
 		}
 	}
 
@@ -830,6 +843,9 @@ func (r *Router) compileSnapshotLocked(cfg *routeConfig) *routeSnapshot {
 			}
 			seenInSvc[key] = struct{}{}
 
+			if _, blocked := cfg.blockedNodes[ep.NodeId]; blocked {
+				continue
+			}
 			healthStatus := cfg.resolveEndpointHealth(svc.Namespace, svc.Name, ep)
 			if !isEndpointHealthy(healthStatus) {
 				continue

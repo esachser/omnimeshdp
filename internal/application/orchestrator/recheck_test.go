@@ -16,16 +16,28 @@ import (
 	"github.com/esachser/omnimeshdp/internal/port/outbound"
 )
 
-// A policy from the control plane closes an open connection that it no longer allows,
-// whether it comes as an update or with the snapshot of a new stream.
-func TestOrchestrator_PolicyChangeClosesOpenConnections(t *testing.T) {
+// A policy from the control plane closes an open connection that it no longer allows, and
+// so does the block of the calling node, whether it comes as an update or with the snapshot
+// of a new stream.
+func TestOrchestrator_ChangeClosesOpenConnections(t *testing.T) {
 	policy := func(action string) []*omnimeshv1.AuthzPolicyInfo {
 		return []*omnimeshv1.AuthzPolicyInfo{{Name: "orders", Namespace: "default", Action: action,
 			Source:      &omnimeshv1.SelectorInfo{Namespace: "default", Name: "orders"},
 			Destination: &omnimeshv1.SelectorInfo{Namespace: "default", Name: "payments"}}}
 	}
-	for name, viaSnapshot := range map[string]bool{"update": false, "snapshot": true} {
-		t.Run(name, func(t *testing.T) {
+	tests := []struct {
+		name        string
+		viaSnapshot bool
+		policies    []*omnimeshv1.AuthzPolicyInfo
+		blocked     []string
+	}{
+		{"policy in an update", false, policy("DENY"), nil},
+		{"policy in a snapshot", true, policy("DENY"), nil},
+		{"block in an update", false, nil, []string{"node-a"}},
+		{"block in a snapshot", true, policy("ALLOW"), []string{"node-a"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			backend, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -74,7 +86,7 @@ func TestOrchestrator_PolicyChangeClosesOpenConnections(t *testing.T) {
 			waitFor(t, "a tunnel is open", func() bool {
 				tunnel, err = hbone.NewClient().OpenTunnelWithOptions(context.Background(), hbone.TunnelOptions{
 					ConnectTimeout: time.Second, TargetHost: listener.Addr().String(), RealDest: "10.10.10.1:80", NodeServiceID: "payments-1",
-					Identity: "spiffe://omnimesh.local/ns/default/sa/orders",
+					Identity: "spiffe://omnimesh.local/ns/default/sa/orders", SourceNodeID: "node-a",
 				})
 				return err == nil
 			})
@@ -91,13 +103,13 @@ func TestOrchestrator_PolicyChangeClosesOpenConnections(t *testing.T) {
 			if err := ping(); err != nil {
 				t.Fatalf("before the change: %v", err)
 			}
-			if viaSnapshot {
+			if tt.viaSnapshot {
 				cp.mu.Lock()
-				cp.reconnectSnapshot = &omnimeshv1.ScopeSnapshot{AuthzPolicies: policy("DENY"), Namespaces: cp.snapshotToReturn.Namespaces}
+				cp.reconnectSnapshot = &omnimeshv1.ScopeSnapshot{AuthzPolicies: tt.policies, BlockedNodes: tt.blocked, Namespaces: cp.snapshotToReturn.Namespaces}
 				cp.mu.Unlock()
 				close(lost.lose)
 			} else {
-				cp.updatesCh <- &omnimeshv1.ScopeUpdate{Type: omnimeshv1.ScopeUpdateType_SCOPE_UPDATE_TYPE_MODIFY, AuthzPolicies: policy("DENY")}
+				cp.updatesCh <- &omnimeshv1.ScopeUpdate{Type: omnimeshv1.ScopeUpdateType_SCOPE_UPDATE_TYPE_MODIFY, AuthzPolicies: tt.policies, BlockedNodes: tt.blocked}
 			}
 			waitFor(t, "the tunnel ends", func() bool { return ping() != nil })
 		})

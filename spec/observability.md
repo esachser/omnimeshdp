@@ -202,7 +202,7 @@ Emitted by `proxy.ClientSideService`, `hbone.Client`, and `hbone.Server`:
 | Metric | OTel Instrument | Description | Attributes |
 |---|---|---|---|
 | `omnimesh.agent.connections.active` | `Int64UpDownCounter` | Active proxied connections | `destination_service`, `destination_namespace` |
-| `omnimesh.agent.connections.total` | `Int64Counter` | Total connections handled | `destination_service`, `result` (`success`, `refused`, `timeout`, `forbidden`, `revoked` (closed after a policy change), `bad_gateway`, `no_route`, `error`) |
+| `omnimesh.agent.connections.total` | `Int64Counter` | Total connections handled | `destination_service`, `result` (`success`, `refused`, `timeout`, `forbidden`, `revoked` (closed after a policy change or because the other node was blocked), `bad_gateway`, `no_route`, `error`) |
 | `omnimesh.agent.connections.duration_ms` | `Float64Histogram` | Connection lifetime (ms) | `destination_service` |
 | `omnimesh.agent.hbone.tunnels.active` | `Int64UpDownCounter` | Active underlying HBONE HTTP/2 transport connections | `peer_node`, `direction` (`egress`/`ingress`) |
 | `omnimesh.agent.hbone.streams.active` | `Int64UpDownCounter` | Active HBONE `CONNECT` HTTP/2 streams | `peer_node`, `direction` |

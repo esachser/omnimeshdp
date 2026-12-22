@@ -39,10 +39,18 @@ type ClientSideService struct {
 	router          *Router
 	svidProvider    outbound.WorkloadSVIDProvider
 	nodeProver      inbound.NodeProver
+	nodeGate        inbound.NodeGate
 	httpBridge      inbound.HTTPStreamBridge
 	telemetry       outbound.TelemetryProvider
 	defaultRetry    model.RetryConfig
 }
+
+// The states of a tunnel to another node, see tunnelWithRetries.
+const (
+	tunnelOpening int32 = iota
+	tunnelInUse
+	tunnelBlocked // its node was blocked
+)
 
 // NewClientSideService constructs a new ClientSideService.
 func NewClientSideService(
@@ -112,6 +120,25 @@ func (s *ClientSideService) SetNodeProver(p inbound.NodeProver) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nodeProver = p
+}
+
+// SetNodeGate makes the service open no tunnels to blocked nodes, and close the open ones
+// when a node is blocked.
+func (s *ClientSideService) SetNodeGate(gate inbound.NodeGate) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nodeGate = gate
+}
+
+// enterNode registers a tunnel to a node, see inbound.NodeGate.
+func (s *ClientSideService) enterNode(nodeID string, closeTunnel func()) (leave func(), err error) {
+	s.mu.RLock()
+	gate := s.nodeGate
+	s.mu.RUnlock()
+	if gate == nil {
+		return func() {}, nil
+	}
+	return gate.Enter(nodeID, closeTunnel)
 }
 
 // nodeProof returns the source of proofs for the agent of destNodeID, or nil.
@@ -468,20 +495,48 @@ func (s *ClientSideService) tunnelWithRetries(
 			clientTLS != nil,
 		)
 
-		tunnel, err := s.hboneClient.OpenTunnelWithOptions(spanCtx, hbone.TunnelOptions{
-			ConnectTimeout: connectTimeout,
-			TargetHost:     resolved.TargetHost,
-			RealDest:       resolved.RealDest,
-			NodeServiceID:  resolved.ServiceID,
-			SourceNodeID:   sourceNodeID,
-			DestService:    destSvc,
-			DestNodeID:     resolved.NodeID,
-			Identity:       identity,
-			TLSConfig:      clientTLS,
-			ServerID:       resolved.SPIFFEID,
-			NodeProof:      s.nodeProof(resolved.NodeID),
+		tunnelCtx, cancelTunnel := context.WithCancelCause(spanCtx)
+		var state atomic.Int32 // tunnelOpening, tunnelInUse or tunnelBlocked
+		leaveNode, err := s.enterNode(resolved.NodeID, func() {
+			// Before the tunnel, so that the application does not take the end for a
+			// complete transfer. While the tunnel opens, another node can still be tried.
+			if state.Swap(tunnelBlocked) == tunnelInUse {
+				resetConn(localConn)
+			}
+			cancelTunnel(domain.ErrNodeBlocked)
 		})
+		var tunnel *hbone.Tunnel
 		if err == nil {
+			tunnel, err = s.hboneClient.OpenTunnelWithOptions(tunnelCtx, hbone.TunnelOptions{
+				ConnectTimeout: connectTimeout,
+				TargetHost:     resolved.TargetHost,
+				RealDest:       resolved.RealDest,
+				NodeServiceID:  resolved.ServiceID,
+				SourceNodeID:   sourceNodeID,
+				DestService:    destSvc,
+				DestNodeID:     resolved.NodeID,
+				Identity:       identity,
+				TLSConfig:      clientTLS,
+				ServerID:       resolved.SPIFFEID,
+				NodeProof:      s.nodeProof(resolved.NodeID),
+			})
+			if err == nil && !state.CompareAndSwap(tunnelOpening, tunnelInUse) {
+				_ = tunnel.Close()
+				err = domain.ErrNodeBlocked
+			}
+			if err != nil {
+				leaveNode()
+			}
+		}
+		if err != nil {
+			if blocked := context.Cause(tunnelCtx); errors.Is(blocked, domain.ErrNodeBlocked) {
+				err = blocked
+			}
+			cancelTunnel(nil)
+		}
+		if err == nil {
+			defer cancelTunnel(nil)
+			defer leaveNode()
 			defer release()
 			if attempt > 0 && metrics != nil {
 				metrics.AddCounter(spanCtx, outbound.MetricRetriesSuccess, 1,
@@ -514,7 +569,11 @@ func (s *ClientSideService) tunnelWithRetries(
 				)
 			}
 			l4Start := time.Now()
-			bridgeErr := bridgeOutboundTunnel(spanCtx, httpBridge, tunnel, bridgeConn, meta)
+			bridgeErr := bridgeOutboundTunnel(tunnelCtx, httpBridge, tunnel, bridgeConn, meta)
+			result := "error"
+			if blocked := context.Cause(tunnelCtx); errors.Is(blocked, domain.ErrNodeBlocked) {
+				bridgeErr, result = blocked, "revoked"
+			}
 			if l4Counter != nil && metrics != nil {
 				metrics.AddUpDownCounter(context.Background(), outbound.MetricRequestsActive, -1,
 					model.MetricAttribute{Key: outbound.MetricAttrDestinationService, Value: destSvc},
@@ -564,7 +623,7 @@ func (s *ClientSideService) tunnelWithRetries(
 				log.Printf("Tunnel bridge error: %v\n", bridgeErr)
 				span.SetError(bridgeErr, bridgeErr.Error())
 				span.End()
-				recordConnOutcome(destSvc, destNS, "error")
+				recordConnOutcome(destSvc, destNS, result)
 				return bridgeErr
 			}
 			span.End()
@@ -645,6 +704,15 @@ func (s *ClientSideService) tunnelWithRetries(
 	}
 }
 
+// resetConn closes a connection in a way that its other side sees as an error (TCP RST,
+// RFC 9293 section 3.10.4), not as the end of the data.
+func resetConn(conn net.Conn) {
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0)
+	}
+	_ = conn.Close()
+}
+
 func bridgeOutboundTunnel(
 	ctx context.Context,
 	httpBridge inbound.HTTPStreamBridge,
@@ -676,6 +744,9 @@ func respondForbiddenOutbound(
 func isRetryableRouteError(ctx context.Context, err error, cfg model.RetryConfig) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
+	}
+	if errors.Is(err, domain.ErrNodeBlocked) {
+		return true // on another node
 	}
 	var statusErr *domain.TunnelStatusError
 	if errors.As(err, &statusErr) {
