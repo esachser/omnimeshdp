@@ -166,7 +166,7 @@ func (b *Bridge) Bridge(ctx context.Context, downstream net.Conn, upstream net.C
 
 	if !b.isDirectionEnabled(meta.Direction) || meta.ConfiguredProto == model.ProtocolTCP {
 		meta.DetectedProto = model.ProtocolTCP
-		if meta.AuthzRequiresL7 {
+		if rawTCPForbidden(meta) {
 			log.Printf("[Authz] event=authz.denied layer=l7 reason=l7_required caller=%q dest_service=%s/%s node_service_id=%q\n",
 				meta.CallerIdentity, meta.Namespace, meta.ServiceName, meta.NodeServiceID)
 			if tracer != nil {
@@ -209,7 +209,7 @@ func (b *Bridge) Bridge(ctx context.Context, downstream net.Conn, upstream net.C
 		}
 		return b.proxyHTTP2(ctx, targetConn, upstream, meta)
 	default:
-		if meta.AuthzRequiresL7 {
+		if rawTCPForbidden(meta) {
 			log.Printf("[Authz] event=authz.denied layer=l7 reason=l7_required caller=%q dest_service=%s/%s node_service_id=%q\n",
 				meta.CallerIdentity, meta.Namespace, meta.ServiceName, meta.NodeServiceID)
 			if tracer != nil {
@@ -219,6 +219,11 @@ func (b *Bridge) Bridge(ctx context.Context, downstream net.Conn, upstream net.C
 		}
 		return b.bridgeL4(ctx, targetConn, upstream, meta)
 	}
+}
+
+// rawTCPForbidden reports whether the policies need to see the HTTP requests of meta.
+func rawTCPForbidden(meta model.ConnectionMeta) bool {
+	return meta.AuthzRequiresL7 || (meta.AllowRawTCP != nil && !meta.AllowRawTCP())
 }
 
 func (b *Bridge) bridgeL4(ctx context.Context, downstream net.Conn, upstream net.Conn, meta model.ConnectionMeta) error {

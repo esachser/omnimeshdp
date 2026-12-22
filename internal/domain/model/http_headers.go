@@ -81,6 +81,9 @@ type ConnectionMeta struct {
 	NodeServiceID   string
 	ServiceLabels   map[string]string
 	AuthzRequiresL7 bool
+	// AllowRawTCP, if set, is asked before bytes are copied without looking at HTTP
+	// requests. The policies may have changed since the connection opened.
+	AllowRawTCP func() bool
 }
 
 // TraceContext stores parsed W3C Trace Context fields for a single HTTP request.

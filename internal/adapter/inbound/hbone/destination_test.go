@@ -21,6 +21,10 @@ type allowAllAuthorizer struct {
 	requests []model.AuthzRequest
 }
 
+func (a *allowAllAuthorizer) RecheckConnection(ctx context.Context, req model.AuthzRequest, _ model.AuthzDecision) model.AuthzDecision {
+	return a.AuthorizeConnection(ctx, req)
+}
+
 func (a *allowAllAuthorizer) AuthorizeConnection(_ context.Context, req model.AuthzRequest) model.AuthzDecision {
 	a.mu.Lock()
 	defer a.mu.Unlock()

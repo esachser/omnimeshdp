@@ -47,6 +47,9 @@ type Server struct {
 	// that answered it, so a tunnel can only reach the service it verified.
 	sniServices sync.Map
 
+	tunnels         openTunnels
+	policiesChanged chan struct{} // see PoliciesChanged
+
 	// nodes checks which node calls, see callingNode.
 	nodes inbound.NodeVerifier
 
@@ -61,6 +64,8 @@ func NewServer(addr string, tlsConfig ...*tls.Config) *Server {
 		addr:         addr,
 		services:     make(map[string]model.NodeServiceInfo),
 		servicesByID: make(map[string]model.NodeServiceInfo),
+
+		policiesChanged: make(chan struct{}, 1),
 	}
 	if len(tlsConfig) > 0 && tlsConfig[0] != nil {
 		s.tlsConfig = tlsConfig[0].Clone()
@@ -262,7 +267,8 @@ func (s *Server) SetHTTPBridge(bridge inbound.HTTPStreamBridge) {
 	s.httpBridge = bridge
 }
 
-// SetAuthorizer configures an inbound Authorizer evaluated at L4 connection establishment.
+// SetAuthorizer configures an inbound Authorizer evaluated at L4 connection establishment,
+// and again for open connections after PoliciesChanged.
 func (s *Server) SetAuthorizer(authorizer inbound.Authorizer) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
@@ -401,6 +407,10 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	}
 
 	log.Printf("Proxy HBONE server running on %s (tls=%v)...\n", ln.Addr().String(), s.tlsConfig != nil)
+
+	recheckCtx, stopRechecks := context.WithCancel(ctx)
+	defer stopRechecks()
+	go recheckLoop(recheckCtx, s.policiesChanged, func() { s.recheckTunnels(recheckCtx) })
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -721,9 +731,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
+	// Registered before the decision, so that no change of the policies is missed.
+	reqCtx, tunnel, endTunnel := s.tunnels.add(reqCtx, w)
+	defer endTunnel()
+
 	authzRequiresL7 := false
 	if authorizer != nil {
-		decision := authorizer.AuthorizeConnection(reqCtx, model.AuthzRequest{
+		authzReq := model.AuthzRequest{
 			Layer:              model.AuthzLayerL4,
 			CallerIdentity:     callerIdentity,
 			CallerVerified:     callerVerified,
@@ -737,7 +751,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			DestProtocol:       resolvedSvc.Protocol,
 			DestLabels:         resolvedSvc.Labels,
 			InboundL7Available: inboundL7Available,
-		})
+		}
+		decision := authorizer.AuthorizeConnection(reqCtx, authzReq)
 		if !decision.Allowed {
 			recordOutcome("forbidden")
 			span.SetAttributes(model.MetricAttribute{Key: outbound.AttrHTTPStatusCode, Value: "403"})
@@ -745,6 +760,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			span.End()
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
+		}
+		authzReq.LastSourceLabels = decision.SourceLabels
+		if tunnel.authorize(authzReq, decision) {
+			s.PoliciesChanged()
 		}
 		authzRequiresL7 = decision.RequiresL7
 		if resolvedNS == "" {
@@ -780,6 +799,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer targetConn.Close()
+	defer context.AfterFunc(reqCtx, func() { _ = targetConn.Close() })()
 
 	w.WriteHeader(http.StatusOK)
 	flusher, hasFlusher := w.(http.Flusher)
@@ -838,9 +858,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			NodeServiceID:   svcID,
 			ServiceLabels:   resolvedSvc.Labels,
 			AuthzRequiresL7: authzRequiresL7,
+			AllowRawTCP:     tunnel.allowRawTCP,
 		}
 		bridgeErr := httpBridge.Bridge(reqCtx, hboneConn, targetConn, meta)
-		if bridgeErr != nil {
+		if tunnel.wasClosed() {
+			recordOutcome("revoked")
+			span.SetError(nil, "no longer allowed by authorization policy")
+		} else if bridgeErr != nil {
 			log.Printf("Inbound HTTP bridge error for %s: %v\n", destAddr, bridgeErr)
 			recordOutcome("error")
 			span.SetError(bridgeErr, bridgeErr.Error())
@@ -852,6 +876,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Raw L4 fallback when HTTP bridge is not configured
+	tunnel.allowRawTCP()
 	if metrics != nil {
 		metrics.AddUpDownCounter(reqCtx, outbound.MetricRequestsActive, 1,
 			model.MetricAttribute{Key: outbound.MetricAttrDestinationService, Value: destSvcLabel},
@@ -921,7 +946,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			)
 		}
 	}
-	recordOutcome("success")
+	if tunnel.wasClosed() {
+		recordOutcome("revoked")
+		span.SetError(nil, "no longer allowed by authorization policy")
+	} else {
+		recordOutcome("success")
+	}
 	span.End()
 }
 

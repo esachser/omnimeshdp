@@ -42,6 +42,10 @@ type identityAuthorizer struct {
 	mismatches atomic.Int32
 }
 
+func (a *identityAuthorizer) RecheckConnection(ctx context.Context, req model.AuthzRequest, _ model.AuthzDecision) model.AuthzDecision {
+	return a.AuthorizeConnection(ctx, req)
+}
+
 func (a *identityAuthorizer) AuthorizeConnection(_ context.Context, req model.AuthzRequest) model.AuthzDecision {
 	if !req.CallerVerified || req.CallerIdentity != a.want[req.DestServiceName] {
 		a.mismatches.Add(1)

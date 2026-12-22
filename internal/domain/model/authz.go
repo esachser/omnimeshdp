@@ -364,12 +364,17 @@ type HTTPAuthzAttributes struct {
 
 // AuthzRequest describes an incoming L4 connection or L7 request to be authorized.
 type AuthzRequest struct {
-	Layer              AuthzLayer
-	CallerIdentity     string
-	CallerVerified     bool
-	SourceNodeID       string
-	SourceAddr         string
-	SourceLabels       map[string]string
+	Layer          AuthzLayer
+	CallerIdentity string
+	CallerVerified bool
+	SourceNodeID   string
+	SourceAddr     string
+	SourceLabels   map[string]string
+	// LastSourceLabels are AuthzDecision.SourceLabels of the previous check of an open
+	// connection. They are used while the labels of the calling instance are not known,
+	// for example because its node is shutting down.
+	LastSourceLabels []map[string]string
+
 	DestNamespace      string
 	DestServiceName    string
 	DestNodeServiceID  string
@@ -383,6 +388,10 @@ type AuthzRequest struct {
 
 // AuthzDecision represents the outcome of evaluating an AuthzRequest.
 type AuthzDecision struct {
+	// SourceLabels are the labels of the calling service's instances on the calling node,
+	// as far as they are known. They are set for connections only.
+	SourceLabels []map[string]string
+
 	Allowed       bool
 	DryRun        bool
 	WouldDeny     bool

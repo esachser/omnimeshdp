@@ -938,7 +938,25 @@ func (e *Engine) evaluate(ctx context.Context, req model.AuthzRequest) model.Aut
 	if e.observer != nil {
 		evalStart = time.Now()
 	}
+	decision := e.judge(req)
+	e.finalizeDecision(ctx, req, decision, evalStart)
+	return decision
+}
 
+// RecheckConnection evaluates the request of an open connection against the present
+// policies. It is logged and counted only if the outcome differs from previous.
+func (e *Engine) RecheckConnection(ctx context.Context, req model.AuthzRequest, previous model.AuthzDecision) model.AuthzDecision {
+	req.Layer = model.AuthzLayerL4
+	start := time.Now()
+	decision := e.judge(req)
+	if decision.Allowed != previous.Allowed || decision.WouldDeny != previous.WouldDeny || decision.WouldAllow != previous.WouldAllow {
+		e.finalizeDecision(ctx, req, decision, start)
+	}
+	return decision
+}
+
+// judge evaluates req against the present policies, without recording anything.
+func (e *Engine) judge(req model.AuthzRequest) model.AuthzDecision {
 	snap := e.snapshot.Load()
 	if snap == nil {
 		snap = compileSnapshot(nil)
@@ -950,8 +968,23 @@ func (e *Engine) evaluate(ctx context.Context, req model.AuthzRequest) model.Aut
 	if snap.shadow != nil && e.mode != model.AuthzModeDisabled {
 		decision = e.compareShadow(snap, req, decision, e.decide(snap.shadow, req))
 	}
-	e.finalizeDecision(ctx, req, decision, evalStart)
+	if req.Layer == model.AuthzLayerL4 {
+		decision.SourceLabels = sourceNodeLabels(snap, decision.SourceIdentity, req)
+	}
 	return decision
+}
+
+// sourceNodeLabels returns the labels of the caller's instances on the calling node, or the
+// last known ones.
+func sourceNodeLabels(snap *authzSnapshot, caller model.SPIFFEIdentity, req model.AuthzRequest) []map[string]string {
+	if req.SourceNodeID == "" {
+		return nil
+	}
+	labels := snap.sourceLabelsByNode[serviceNodeKey{namespace: caller.Namespace, name: caller.ServiceName, nodeID: req.SourceNodeID}]
+	if len(labels) == 0 {
+		return req.LastSourceLabels
+	}
+	return labels
 }
 
 // decide evaluates req against the policies of snap, without recording anything.
@@ -1409,14 +1442,7 @@ func matchesSourceSelector(
 			if !caller.IsWorkload {
 				return false
 			}
-			var candidates []map[string]string
-			if req.SourceNodeID != "" {
-				candidates = snap.sourceLabelsByNode[serviceNodeKey{
-					namespace: caller.Namespace,
-					name:      caller.ServiceName,
-					nodeID:    req.SourceNodeID,
-				}]
-			}
+			candidates := sourceNodeLabels(snap, caller, req)
 			if len(candidates) == 0 {
 				// The labels of the calling instance are not known. An ALLOW policy must
 				// not match then. A DENY policy matches if any instance has the labels.
