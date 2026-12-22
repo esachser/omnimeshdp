@@ -198,11 +198,13 @@ func (t *Tunnel) Close() error {
 
 // Client establishes and manages HTTP/2 HBONE tunnels to mesh endpoints.
 type Client struct {
-	httpClient  *http.Client
-	tlsClients  *tlsClientCache
-	renewer     *connRenewer
-	telemetryMu sync.RWMutex
-	telemetry   outbound.TelemetryProvider
+	httpClient *http.Client
+	tlsClients *tlsClientCache
+	renewer    *connRenewer
+	// destinations has a *peerConn for each open *tls.Conn.
+	destinations sync.Map
+	telemetryMu  sync.RWMutex
+	telemetry    outbound.TelemetryProvider
 }
 
 // SetTelemetry configures the TelemetryProvider used for HBONE tunnel, mTLS, and trace propagation.
@@ -313,7 +315,8 @@ func (c *Client) newTLSClient(targetHost string, cfg *tls.Config) *http.Client {
 			}
 
 			trackedConn := wrapTrackedTransportConn(rawConn, targetHost, "egress", metrics)
-			tlsConn := tls.Client(trackedConn, cfg)
+			var tlsConn *tls.Conn
+			tlsConn = tls.Client(&closeNotifier{Conn: trackedConn, onClose: func() { c.forgetDestination(tlsConn) }}, cfg)
 
 			start := time.Now()
 			err = tlsConn.HandshakeContext(ctx)
@@ -340,6 +343,7 @@ func (c *Client) newTLSClient(targetHost string, cfg *tls.Config) *http.Client {
 				_ = tlsConn.Close()
 				return nil, err
 			}
+			c.watchDestination(tlsConn)
 			return tlsConn, nil
 		},
 		ForceAttemptHTTP2: true,
@@ -402,6 +406,9 @@ func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) 
 	reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
 		if conn, ok := info.Conn.(*tls.Conn); ok {
 			usedConn.Store(conn)
+			if destination := c.destination(conn); destination != nil {
+				destination.closeIfExpired() // the timer may be late
+			}
 		}
 	}})
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodConnect, reqURL, pr)
@@ -529,10 +536,10 @@ func (c *Client) OpenTunnelWithOptions(ctx context.Context, opts TunnelOptions) 
 	if conn := usedConn.Load(); conn != nil && opts.CurrentTLSConfig != nil {
 		certificate, err := clientCertificate(opts.TLSConfig)
 		if err == nil {
-			err = c.renewer.add(conn, tunnel, opts.TargetHost, opts.ServerID, certificate, opts.CurrentTLSConfig)
+			err = c.renewer.add(conn, c.destination(conn), tunnel, opts.TargetHost, opts.ServerID, certificate, opts.CurrentTLSConfig)
 		}
 		if err != nil {
-			log.Printf("The HBONE tunnel to %s ends when the certificate of %q expires, because it cannot be renewed: %v\n", opts.TargetHost, opts.Identity, err)
+			log.Printf("The HBONE tunnel to %s ends when the certificate of %q or of the destination expires, because it cannot be renewed: %v\n", opts.TargetHost, opts.Identity, err)
 		} else {
 			tunnel.onClose = func() { c.renewer.remove(conn, tunnel) }
 		}
