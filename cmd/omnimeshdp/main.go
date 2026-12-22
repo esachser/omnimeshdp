@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/esachser/omnimeshdp/internal/adapter/outbound/configfile"
 	"github.com/esachser/omnimeshdp/internal/application/orchestrator"
 	"github.com/esachser/omnimeshdp/internal/domain/model"
 )
@@ -41,6 +42,7 @@ func main() {
 	orch := orchestrator.NewOrchestrator(
 		orchestrator.WithConfig(cfg),
 		orchestrator.WithProcessorFactory(createPacketProcessor),
+		orchestrator.WithConfigStore(configfile.NewStore(cfg.ControlPlane.SavedConfigFile)),
 	)
 
 	if err := orch.Run(ctx); err != nil {

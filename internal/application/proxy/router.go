@@ -3,8 +3,10 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"net/netip"
 	"slices"
@@ -593,6 +595,41 @@ func (r *Router) ApplySnapshot(snapshot *omnimeshv1.ScopeSnapshot) {
 
 	log.Printf("Router: ScopeSnapshot applied with %d services, %d routes, %d traffic policies, %d health entries, and %d namespaces\n",
 		len(snapshot.Services), len(snapshot.Routes), len(snapshot.TrafficPolicies), len(snapshot.EndpointHealth), len(snapshot.Namespaces))
+}
+
+// Config returns the services, routes, traffic policies and namespaces in use, in a
+// fixed order. Applying it to a new router gives the same routing. The messages in it
+// are shared and must not be changed. Endpoint health is not included.
+func (r *Router) Config() *omnimeshv1.ScopeSnapshot {
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
+	config := &omnimeshv1.ScopeSnapshot{
+		Services: sortedValues(r.config.services, strings.Compare),
+		TrafficPolicies: sortedValues(r.config.trafficPolicies, func(a, b policyKey) int {
+			return cmp.Or(cmp.Compare(a.namespace, b.namespace), cmp.Compare(a.name, b.name))
+		}),
+		Namespaces: sortedValues(r.config.namespaces, strings.Compare),
+	}
+	services := slices.SortedFunc(maps.Keys(r.config.routes), func(a, b serviceKey) int {
+		return cmp.Or(cmp.Compare(a.namespace, b.namespace), cmp.Compare(a.name, b.name))
+	})
+	for _, sk := range services {
+		config.Routes = append(config.Routes, &omnimeshv1.RouteInfo{
+			Namespace:   sk.namespace,
+			ServiceName: sk.name,
+			TargetNodes: slices.Clone(r.config.routes[sk]),
+		})
+	}
+	return config
+}
+
+// sortedValues returns the values of m in the order of their keys.
+func sortedValues[K comparable, V any](m map[K]V, compare func(a, b K) int) []V {
+	values := make([]V, 0, len(m))
+	for _, k := range slices.SortedFunc(maps.Keys(m), compare) {
+		values = append(values, m[k])
+	}
+	return values
 }
 
 // ApplyUpdate incrementally updates the routing table with a ScopeUpdate.

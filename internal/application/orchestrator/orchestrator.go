@@ -25,6 +25,7 @@ import (
 	"github.com/esachser/omnimeshdp/internal/application/authz"
 	"github.com/esachser/omnimeshdp/internal/application/httpproxy"
 	"github.com/esachser/omnimeshdp/internal/application/proxy"
+	"github.com/esachser/omnimeshdp/internal/application/savedconfig"
 	"github.com/esachser/omnimeshdp/internal/application/service"
 	"github.com/esachser/omnimeshdp/internal/application/serviceidentity"
 	"github.com/esachser/omnimeshdp/internal/domain"
@@ -72,6 +73,9 @@ type Orchestrator struct {
 	listeningProcesses outbound.ListeningProcessFinder
 	// interceptionStartTimeout bounds how long startup waits for traffic capture.
 	interceptionStartTimeout time.Duration
+	// configStore keeps the configuration across restarts. Without it, the agent
+	// cannot start while the control plane is down.
+	configStore outbound.ConfigStore
 
 	// Internal state across steps
 	runCtx             context.Context
@@ -96,6 +100,8 @@ type Orchestrator struct {
 	// interceptionErr says why traffic capture is not active, or is nil when it is
 	// (or when there is nothing to capture). Protected by mu.
 	interceptionErr error
+	// waitingErr says why the agent has no configuration yet, or is nil. Protected by mu.
+	waitingErr error
 	// running is true once startup finished. Protected by mu.
 	running          bool
 	servicesToDeploy []model.NodeServiceInfo
@@ -128,6 +134,9 @@ func WithInterceptionStartTimeout(timeout time.Duration) Option {
 func (o *Orchestrator) Ready() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.waitingErr != nil {
+		return fmt.Errorf("not ready: no configuration yet: %w", o.waitingErr)
+	}
 	if o.interceptionErr != nil {
 		return fmt.Errorf("not ready: %w", o.interceptionErr)
 	}
@@ -212,6 +221,13 @@ func WithListenerOpener(fn ListenerOpener) Option {
 func WithRetryInterval(interval time.Duration) Option {
 	return func(o *Orchestrator) {
 		o.retryInterval = interval
+	}
+}
+
+// WithConfigStore sets where the configuration is kept across restarts.
+func WithConfigStore(store outbound.ConfigStore) Option {
+	return func(o *Orchestrator) {
+		o.configStore = store
 	}
 }
 
@@ -573,16 +589,19 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		o.controlPlaneAgent.SetServiceProver(prover)
 	}
 
-	if err := o.controlPlaneAgent.Connect(ctx); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrControlPlaneConnectionFailed, err)
+	saver, err := o.configSaver()
+	if err != nil {
+		return err
 	}
-	log.Println("[Step 4/10] Successfully connected to Control Plane.")
 
 	// Step 5: Receive the inicial ScopeSnapshot and prepare routing config.
-	log.Println("[Step 5/10] Receiving initial ScopeSnapshot and preparing routing config...")
-	snapshot, err := o.controlPlaneAgent.RegisterAndGetSnapshot(ctx, o.config.Listeners.ExternalAddr, nil)
+	snapshot, fromFile, err := o.initialConfig(ctx, saver)
 	if err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrInitialScopeSnapshotFailed, err)
+		if ctx.Err() != nil {
+			log.Println("Shutdown signal received before the agent had a configuration.")
+			return nil
+		}
+		return err
 	}
 	o.router.ApplySnapshot(snapshot)
 	if o.authzEngine != nil {
@@ -590,6 +609,12 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 	log.Printf("[Step 5/10] ScopeSnapshot processed: %d services, %d routes, %d authz policies, %d namespaces.\n",
 		len(snapshot.Services), len(snapshot.Routes), len(snapshot.AuthzPolicies), len(snapshot.Namespaces))
+	applied := func(applyErr error) {
+		o.controlPlaneAgent.ConfirmConfig(ctx, applyErr)
+		if saver != nil {
+			saver.Changed()
+		}
+	}
 
 	// subnetsErr is why the packet filter does not follow the configuration, or nil. It
 	// is tried again with every message until it works. Only the goroutine that receives
@@ -610,7 +635,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			o.authzEngine.ApplySnapshot(newSnapshot)
 		}
 		syncSubnets("ScopeSnapshot")
-		o.controlPlaneAgent.ConfirmConfig(ctx, subnetsErr)
+		applied(subnetsErr)
 	})
 
 	// Step 6: Extract namespace subnets from the initial ScopeSnapshot.
@@ -641,7 +666,18 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return fmt.Errorf("%w: %v", domain.ErrPacketProcessorInitFailed, err)
 	}
 	log.Println("[Step 7/10] Packet filtering configured and traffic capture active.")
-	o.controlPlaneAgent.ConfirmConfig(ctx, nil)
+	if saver != nil {
+		saveCtx, stopSaving := context.WithCancel(ctx)
+		defer stopSaving() // before Cleanup, which waits for the last save
+		o.wg.Go(func() {
+			saver.Run(saveCtx, savedconfig.Source{Config: o.currentConfig, Connected: o.controlPlaneAgent.Connected})
+		})
+	}
+	if fromFile {
+		o.controlPlaneAgent.StartOffline()
+	} else {
+		applied(nil)
+	}
 
 	// Step 8: Read from config and files what services to deploy.
 	log.Println("[Step 8/10] Reading from config and files what services to deploy...")
@@ -704,7 +740,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			if len(update.Namespaces) > 0 || subnetsErr != nil {
 				syncSubnets("ScopeUpdate")
 			}
-			o.controlPlaneAgent.ConfirmConfig(ctx, subnetsErr)
+			applied(subnetsErr)
 		})
 		if err != nil && ctx.Err() == nil {
 			streamErrCh <- err
@@ -721,11 +757,101 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		log.Println("Shutdown signal received.")
 	case err := <-streamErrCh:
 		log.Printf("Control Plane stream terminated with error: %v\n", err)
+		if errors.Is(err, domain.ErrControlPlaneRefused) {
+			return err
+		}
 	}
 
 	// Step 10: Clean up and exit.
 	log.Println("[Step 10/10] Cleaning up and exiting...")
 	return nil
+}
+
+// configSaver returns what saves the configuration for the next start, or nil when that
+// is turned off.
+func (o *Orchestrator) configSaver() (*savedconfig.Saver, error) {
+	if o.configStore == nil {
+		return nil, nil
+	}
+	maxAge, err := o.config.ControlPlane.SavedConfigLimit()
+	if err != nil {
+		return nil, fmt.Errorf("%w: control_plane.saved_config_max_age: %w", domain.ErrConfigLoadFailed, err)
+	}
+	if maxAge == 0 {
+		return nil, nil
+	}
+	saver := savedconfig.NewSaver(o.configStore, o.config.ControlPlane.NodeID, o.config.ControlPlane.Address, maxAge)
+	o.controlPlaneAgent.SetRefusedHandler(saver.Forget)
+	return saver, nil
+}
+
+// currentConfig returns the configuration in use, to be saved.
+func (o *Orchestrator) currentConfig() *omnimeshv1.ScopeSnapshot {
+	config := o.router.Config()
+	if o.authzEngine != nil {
+		config.AuthzPolicies = o.authzEngine.Policies()
+	}
+	return config
+}
+
+// initialConfig returns the first configuration of the agent. When the control plane
+// cannot be reached, that is the saved one, and fromFile is true. Without a usable saved
+// one it keeps trying to connect until ctx ends. It gives up when the control plane
+// refuses the node.
+func (o *Orchestrator) initialConfig(ctx context.Context, saver *savedconfig.Saver) (snapshot *omnimeshv1.ScopeSnapshot, fromFile bool, err error) {
+	o.controlPlaneAgent.SetExternalAddr(o.config.Listeners.ExternalAddr)
+	for first := true; ; first = false {
+		snapshot, err = o.connectAndRegister(ctx)
+		if err == nil {
+			o.setWaitingErr(nil)
+			return snapshot, false, nil
+		}
+		if ctx.Err() != nil {
+			return nil, false, err
+		}
+		if errors.Is(err, domain.ErrControlPlaneRefused) {
+			if saver != nil {
+				saver.Forget()
+			}
+			return nil, false, err
+		}
+		if first && saver != nil {
+			saved, age, loadErr := saver.Load()
+			if loadErr == nil {
+				log.Printf("[Step 5/10] WARNING: the control plane cannot be reached (%v). Starting with the saved configuration, which was current %v ago. The agent keeps trying to connect.\n",
+					err, age.Round(time.Second))
+				return saved, true, nil
+			}
+			log.Printf("[Step 5/10] Cannot start without the control plane: %v\n", loadErr)
+		}
+		o.setWaitingErr(err)
+		log.Printf("[Step 5/10] WARNING: no configuration yet, the agent is not ready and keeps trying: %v\n", err)
+		if !o.controlPlaneAgent.WaitRetry(ctx) {
+			return nil, false, err
+		}
+	}
+}
+
+// connectAndRegister makes one attempt at steps 4 and 5.
+func (o *Orchestrator) connectAndRegister(ctx context.Context) (*omnimeshv1.ScopeSnapshot, error) {
+	if err := o.controlPlaneAgent.Connect(ctx); err != nil {
+		return nil, fmt.Errorf("%w: %w", domain.ErrControlPlaneConnectionFailed, err)
+	}
+	log.Println("[Step 4/10] Successfully connected to Control Plane.")
+
+	log.Println("[Step 5/10] Receiving initial ScopeSnapshot and preparing routing config...")
+	snapshot, err := o.controlPlaneAgent.RegisterAndGetSnapshot(ctx, o.config.Listeners.ExternalAddr, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", domain.ErrInitialScopeSnapshotFailed, err)
+	}
+	return snapshot, nil
+}
+
+// setWaitingErr records why the agent has no configuration yet, or nil when it has.
+func (o *Orchestrator) setWaitingErr(err error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.waitingErr = err
 }
 
 // Cleanup terminates all opened listeners, connections, and packet processors.
